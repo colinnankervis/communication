@@ -1,0 +1,3252 @@
+/* Communication daemon.
+ *
+ * The master binds the game port and passes it on --listen-fd.
+ * Each accepted socket is one thread, up to the session cap. A
+ * client sends one login frame. Type PROTO_LOGIN_KEY matches
+ * active_player. Type PROTO_LOGIN_AGENT matches that game's agent
+ * table. Type PROTO_LOGIN_AGENT_FAMILY matches family. An agent or
+ * a family skips expiry and does not write active_player. MySQL is
+ * read on the logging thread at login only. This
+ * process hashes the 32 raw key bytes either way. The logging
+ * thread matches the hash and writes the communication log. That
+ * thread is the only one that holds the database connection. On
+ * success this process asks the simulation to place that account's
+ * object, then sends one view HELLO, one snapshot, and one actions
+ * message. An agent uses the same view frames. Its HELLO account id
+ * is PROTO_AGENT_ACTOR_BASE plus the agent table id, and its kind
+ * is PROTO_ACCOUNT_AGENT. A family HELLO account id is
+ * PROTO_FAMILY_ACTOR_BASE plus the family table id, and its kind is
+ * PROTO_ACCOUNT_FAMILY. The counted name on HELLO is the display
+ * name. ENTER for that session carries the optional spawn string.
+ * A family login loads at most 16 family_actor rows into this
+ * process. Those rows are not spawned and are not written into the
+ * control region. On failure it writes a denial and
+ * closes, and one stderr line names the peer and the check that
+ * failed. The key and the hash are not on that line. A denial
+ * before a match leaves user_id, agent_id, and family_id null. There is no
+ * error body. It maps the control region and
+ * waits until the simulation publishes ready. A published map is
+ * mapped read-only. The snapshot carries that chunk's cells and
+ * the objects live at that generation. The actions message is the
+ * ruleset's legal_actions on that image. The ruleset is the
+ * ruleset_name in --config. A missing key is refused.
+ * ruleset5 offers W, A, S, and D when the published affordance
+ * set contains that id. A command with one of those ids is queued on that
+ * connection's session. actor_id is the authenticated account.
+ * This process waits until the simulation applies that slot, then
+ * sends a new snapshot and the same actions. ruleset5 sends a
+ * RESULT frame for each applied action of this account, and the
+ * snapshot carries sim_tick plus a name table after the objects.
+ * Any other id is
+ * rejected and the queue is unchanged. The same observation is
+ * sent when the map generation changes, so other players' moves
+ * arrive without a command. A HEARTBEAT frame has an empty payload.
+ * It refreshes activity. A player heartbeat also refreshes the
+ * active_player expiry. An agent or family heartbeat does not. It is not
+ * queued. A SAY frame is a spoken line. This process keeps a ring
+ * of those lines and writes each one to every live connection. It
+ * is not queued and it is not a ruleset action. A connection with
+ * no frame for 10 minutes, or past a player expiry deadline, is
+ * shut down. An agent or family deadline stays 0, so only silence closes
+ * that socket. The disconnect path logs why that socket ended.
+ * A player row is deleted. An agent row stays. A family row stays.
+ * The log row carries the agent table id or the family table id,
+ * not the shifted account id. A second login
+ * for the same account logs disconnect_second_login and does not
+ * delete the row. SIGTERM clears every active_player row before
+ * the process exits. It does not delete agent or family rows.
+ * The next process clears the table again before it accepts.
+ */
+
+#include "login/login.h"
+#include "region/region.h"
+#include "rulesets/ruleset5.h"
+#include "view/view.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdatomic.h>
+#include <mysql.h>
+#include <openssl/sha.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+_Static_assert(sizeof(struct proto_frame) == 16, "proto_frame");
+_Static_assert(sizeof(struct proto_login_key) == 32, "login key");
+_Static_assert(sizeof(struct proto_view_hello) == 104, "view hello");
+_Static_assert(sizeof(struct proto_view_snapshot) == 40, "view snapshot");
+_Static_assert(sizeof(struct proto_view_actions) == 8, "view actions");
+_Static_assert(sizeof(struct proto_view_command) == sizeof(struct proto_action),
+	       "view command");
+_Static_assert(sizeof(struct proto_view_rejection) == 8, "view rejection");
+_Static_assert(sizeof(struct proto_view_say) == 112u, "say record");
+
+#define COMM_CNF "/etc/gamed/communication.cnf"
+#define COMM_IDLE_SEC 600
+#define COMM_WATCH_MS 100
+
+enum {
+	TAKE_CLOSED = 0,
+	TAKE_QUEUED = 1,
+	TAKE_REFUSED = 2,
+	TAKE_HEARTBEAT = 3,
+	TAKE_SAY = 4
+};
+
+enum {
+	JOB_AUTH = 1,
+	JOB_DENIAL = 2,
+	JOB_DISC = 3,
+	JOB_TOUCH = 4,
+	JOB_DISC_KEEP = 5
+};
+
+/* Why a live socket ended. The idle thread writes IDLE or EXPIRY
+ * before it shuts the socket down. The connection thread writes
+ * ERROR for a failed frame or a failed write, and leaves CLIENT
+ * when the peer closes. SECOND_LOGIN is not a slot: that login
+ * never claims one.
+ */
+enum {
+	COMM_DISC_CLIENT = 0,
+	COMM_DISC_IDLE,
+	COMM_DISC_EXPIRY,
+	COMM_DISC_ERROR,
+	COMM_DISC_SECOND_LOGIN,
+	COMM_DISC_KICK
+};
+
+#define COMM_ROSTER_CAP 16u
+
+struct comm_member {
+	uint64_t actor_base;
+	char actor_name[33];
+	char caste[33];
+	uint8_t singleton;
+};
+
+struct conn_slot {
+	int on;
+	int fd;
+	int say_fd;
+	int down;
+	int reason;
+	int agent;
+	int family;
+	uint16_t kind;
+	uint64_t user_id;
+	int64_t activity;
+	uint64_t deadline;
+	uint8_t roster_n;
+	struct comm_member roster[COMM_ROSTER_CAP];
+};
+
+struct job_result {
+	int accept;
+	int agent;
+	int family;
+	uint64_t account_id;
+	uint16_t kind;
+	uint16_t identity_kind;
+	uint64_t expires_unix;
+	uint64_t family_table_id;
+	uint8_t name_len;
+	uint8_t spawn_len;
+	uint8_t roster_n;
+	char display_name[PROTO_USERNAME_MAX + 1u];
+	char spawn[64];
+	struct comm_member roster[COMM_ROSTER_CAP];
+	/* Set when accept is 0. A string literal. Never a key or a hash. */
+	const char *reason;
+};
+
+static const char *game_database;
+static uint64_t catalog_id;
+static const struct sim_ruleset *ruleset;
+static const struct proto_map_chunk *game_map;
+static size_t game_map_n;
+static size_t game_file_n;
+static struct proto_control_region *control_region;
+static pthread_mutex_t job_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t job_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t done_cv = PTHREAD_COND_INITIALIZER;
+static int job_posted;
+static int job_ready;
+static int job_kind;
+static int job_reason;
+static char job_hash[65];
+static uint64_t job_user;
+static struct job_result job_result;
+static pthread_mutex_t conn_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct conn_slot conns[PROTO_CONTROL_REGION_SESSION_CAP];
+static int threads_out;
+
+/* Spoken lines stay in this process. One sequence, a ring of the
+ * newest lines, and a mutex that is never held with conn_mu.
+ */
+#define SAY_RING 32u
+
+struct say_line {
+	uint64_t seq;
+	uint64_t account_id;
+	uint16_t text_len;
+	uint16_t name_len;
+	uint8_t text[PROTO_SAY_MAX];
+	uint8_t name[PROTO_SAY_NAME_MAX];
+};
+
+static pthread_mutex_t say_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct say_line say_ring[SAY_RING];
+static uint64_t say_seq;
+
+static struct proto_control_region *map_region(int fd)
+{
+	struct stat st;
+	void *mem;
+
+	if (fstat(fd, &st) != 0)
+		return NULL;
+	if (st.st_size < (off_t)sizeof(struct proto_control_region)) {
+		errno = EINVAL;
+		return NULL;
+	}
+	mem = mmap(NULL, sizeof(struct proto_control_region),
+		   PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (mem == MAP_FAILED)
+		return NULL;
+	return mem;
+}
+
+/* Returns after the simulation store-releases ready. The signal
+ * thread exits the process if the master dies while this waits.
+ */
+static int wait_ready(struct proto_control_region *region)
+{
+	struct timespec pause;
+
+	pause.tv_sec = 0;
+	pause.tv_nsec = 1000000L;
+	for (;;) {
+		if (proto_control_region_observe(region) == PROTO_CONTROL_REGION_READY)
+			break;
+		nanosleep(&pause, NULL);
+	}
+	if (region->magic != PROTO_CONTROL_REGION_MAGIC ||
+	    region->version != (uint16_t)PROTO_LAYOUT_VERSION ||
+	    region->map_count > PROTO_CONTROL_REGION_MAP_CAP)
+		return -1;
+	return 0;
+}
+
+/* Local time, the program name, then the message. flockfile keeps
+ * one line whole when several threads write.
+ */
+static void emit_line(FILE *fp, const char *fmt, va_list ap)
+{
+	char stamp[32];
+	time_t now;
+	struct tm tm;
+
+	now = time(NULL);
+	if (localtime_r(&now, &tm) == NULL ||
+	    strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &tm) == 0)
+		snprintf(stamp, sizeof stamp, "0000-00-00 00:00:00");
+	flockfile(fp);
+	fprintf(fp, "%s communication: ", stamp);
+	vfprintf(fp, fmt, ap);
+	funlockfile(fp);
+}
+
+__attribute__((format(printf, 1, 2)))
+static void note(const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	emit_line(stderr, fmt, ap);
+	va_end(ap);
+}
+
+static void usage(void)
+{
+	note(
+		"usage: communication --supervisor-fd 3 --control-fd 4 "
+		"[--map-fd 5] --listen-fd 6 --port PORT --database NAME "
+		"--catalog-id ID --config PATH\n");
+}
+
+/* Four characters of a PROTO_FOURCC, in wire order. */
+static void note_magic(const char *name, uint32_t magic)
+{
+	char text[5];
+
+	text[0] = (char)(magic & 0xffu);
+	text[1] = (char)((magic >> 8) & 0xffu);
+	text[2] = (char)((magic >> 16) & 0xffu);
+	text[3] = (char)((magic >> 24) & 0xffu);
+	text[4] = '\0';
+	note("%s %s\n", name, text);
+}
+
+/* Exports this binary links, then the layout magics and versions
+ * those headers were compiled with. */
+static void note_build(void)
+{
+	const struct sim_ruleset *linked[] = {
+		sim_ruleset5_export(),
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof linked / sizeof linked[0]; i++) {
+		const struct sim_ruleset *rs = linked[i];
+
+		if (rs == NULL || rs->name == NULL)
+			note("ruleset: missing\n");
+		else
+			note("ruleset: %s abi %u\n", rs->name, rs->version);
+	}
+	note("PROTO_LAYOUT_VERSION %u\n", PROTO_LAYOUT_VERSION);
+	note_magic("PROTO_STORE5_MAGIC", PROTO_STORE5_MAGIC);
+	note("PROTO_STORE5_VERSION %u\n", PROTO_STORE5_VERSION);
+	note_magic("PROTO_MAP5_MAGIC", PROTO_MAP5_MAGIC);
+	note("PROTO_MAP5_VERSION %u\n", PROTO_MAP5_VERSION);
+	note_magic("PROTO_OBJ5_MAGIC", PROTO_OBJ5_MAGIC);
+	note("PROTO_OBJ5_VERSION %u\n", PROTO_OBJ5_VERSION);
+	note("PROTO_MAP_VERSION %u\n", PROTO_MAP_VERSION);
+	note_magic("PROTO_VIEW_MAGIC", PROTO_VIEW_MAGIC);
+	note_magic("PROTO_LOGIN_MAGIC", PROTO_LOGIN_MAGIC);
+	note_magic("PROTO_QUEUE_MAGIC", PROTO_QUEUE_MAGIC);
+	note_magic("PROTO_CONTROL_REGION_MAGIC", PROTO_CONTROL_REGION_MAGIC);
+}
+
+static int map_published(int fd, uint64_t nbytes)
+{
+	struct stat st;
+	void *mem;
+
+	if (nbytes < sizeof(struct proto_map_chunk) || nbytes > (uint64_t)SIZE_MAX) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (fstat(fd, &st) != 0)
+		return -1;
+	if (st.st_size < (off_t)nbytes || (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
+		errno = EINVAL;
+		return -1;
+	}
+	/* nbytes is one image. The memfd holds three, and the
+	 * published image begins at front_offset.
+	 */
+	mem = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+	if (mem == MAP_FAILED)
+		return -1;
+	game_map = mem;
+	game_map_n = (size_t)nbytes;
+	game_file_n = (size_t)st.st_size;
+	return 0;
+}
+
+/* Copy the published image. front_offset 0 is the base. The
+ * sequence check is the same seqlock as before.
+ */
+static int copy_front(unsigned char *dst)
+{
+	int attempt;
+
+	if (control_region == NULL || game_map == NULL || dst == NULL)
+		return -1;
+	for (attempt = 0; attempt < 1000; attempt++) {
+		uint32_t s1;
+		uint32_t s2;
+		uint64_t off;
+
+		s1 = __atomic_load_n(&control_region->map[0].sequence, __ATOMIC_RELAXED);
+		if (s1 & 1u)
+			continue;
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		off = __atomic_load_n(&control_region->map[0].front_offset, __ATOMIC_RELAXED);
+		if (off > game_file_n || game_map_n > game_file_n - (size_t)off)
+			continue;
+		memcpy(dst, (const unsigned char *)game_map + (size_t)off, game_map_n);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		s2 = __atomic_load_n(&control_region->map[0].sequence, __ATOMIC_RELAXED);
+		if (s1 == s2)
+			return 0;
+	}
+	return -1;
+}
+
+static int need_fd(const char *arg)
+{
+	char *end = NULL;
+	long n;
+
+	errno = 0;
+	n = strtol(arg, &end, 10);
+	if (errno != 0 || end == arg || *end != '\0' || n < 0 || n > 1024)
+		return -1;
+	if (fcntl((int)n, F_GETFD) < 0)
+		return -1;
+	return (int)n;
+}
+
+static int ident_ok(const char *s)
+{
+	size_t i;
+	size_t n;
+
+	if (s == NULL)
+		return 0;
+	n = strlen(s);
+	if (n < 1 || n > 32)
+		return 0;
+	if (!((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')))
+		return 0;
+	for (i = 1; i < n; i++) {
+		char c = s[i];
+
+		if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		      (c >= '0' && c <= '9') || c == '_'))
+			return 0;
+	}
+	return 1;
+}
+
+static int parse_catalog(const char *text, uint64_t *out)
+{
+	char *end = NULL;
+	unsigned long long n;
+
+	errno = 0;
+	n = strtoull(text, &end, 10);
+	if (errno != 0 || end == text || *end != '\0' || n == 0)
+		return -1;
+	*out = (uint64_t)n;
+	return 0;
+}
+
+static void hash_key(const uint8_t key[PROTO_TOKEN_BYTES], char out[65])
+{
+	unsigned char dig[SHA256_DIGEST_LENGTH];
+	static const char hex[] = "0123456789abcdef";
+	size_t i;
+
+	SHA256(key, PROTO_TOKEN_BYTES, dig);
+	for (i = 0; i < SHA256_DIGEST_LENGTH; i++) {
+		out[i * 2] = hex[dig[i] >> 4];
+		out[i * 2 + 1] = hex[dig[i] & 0x0f];
+	}
+	out[64] = '\0';
+}
+
+/* Length is part of the difference, so a short column still takes the
+ * full walk. The caller does not learn which byte mismatched.
+ */
+static int hash_matches(const char *got, unsigned long got_len, const char *want)
+{
+	char buf[64];
+	unsigned int diff = (unsigned int)got_len ^ 64u;
+	size_t n;
+	size_t i;
+
+	memset(buf, 0, sizeof buf);
+	n = got_len < 64 ? got_len : 64;
+	if (got != NULL && n > 0)
+		memcpy(buf, got, n);
+	for (i = 0; i < 64; i++)
+		diff |= (unsigned char)buf[i] ^ (unsigned char)want[i];
+	return diff == 0;
+}
+
+/* 0 the buffer is full. 1 the peer closed. -1 a read error.
+ */
+static int read_full(int fd, void *buf, size_t n)
+{
+	uint8_t *p = buf;
+
+	while (n > 0) {
+		ssize_t got = recv(fd, p, n, 0);
+
+		if (got == 0)
+			return 1;
+		if (got < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		p += (size_t)got;
+		n -= (size_t)got;
+	}
+	return 0;
+}
+
+static int write_full(int fd, const void *buf, size_t n)
+{
+	const uint8_t *p = buf;
+
+	while (n > 0) {
+		ssize_t put = send(fd, p, n, MSG_NOSIGNAL);
+
+		if (put < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (put == 0)
+			return -1;
+		p += (size_t)put;
+		n -= (size_t)put;
+	}
+	return 0;
+}
+
+/* Set by the signal thread. The logging thread deletes every
+ * active_player row, then stores active_cleared. Stop and restart
+ * both SIGTERM this process. A killed process leaves the rows, and
+ * the next process deletes them before accept.
+ */
+static atomic_int comm_stop;
+static atomic_int active_ready;
+static atomic_int active_cleared;
+
+static void *signal_thread(void *unused)
+{
+	sigset_t set;
+	int sig;
+
+	(void)unused;
+	sigemptyset(&set);
+	sigaddset(&set, SIGHUP);
+	sigaddset(&set, SIGTERM);
+	sigaddset(&set, SIGINT);
+	sigaddset(&set, SIGCHLD);
+	for (;;) {
+		if (sigwait(&set, &sig) != 0)
+			continue;
+		if (sig == SIGTERM || sig == SIGINT || sig == SIGHUP) {
+			struct timespec pause;
+			int i;
+
+			pthread_mutex_lock(&job_mu);
+			atomic_store(&comm_stop, 1);
+			pthread_cond_signal(&job_cv);
+			pthread_mutex_unlock(&job_mu);
+			pause.tv_sec = 0;
+			pause.tv_nsec = 100000000L;
+			for (i = 0; i < 80 && !atomic_load(&active_cleared); i++)
+				nanosleep(&pause, NULL);
+			_exit(0);
+		}
+	}
+	return NULL;
+}
+
+static MYSQL *open_db(void)
+{
+	MYSQL *db;
+	unsigned int timeout = 5;
+
+	db = mysql_init(NULL);
+	if (db == NULL)
+		return NULL;
+	mysql_options(db, MYSQL_READ_DEFAULT_FILE, COMM_CNF);
+	mysql_options(db, MYSQL_READ_DEFAULT_GROUP, "client");
+	mysql_options(db, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
+	if (mysql_real_connect(db, NULL, NULL, NULL, game_database, 0, NULL, 0) == NULL) {
+		note("database: %s\n", mysql_error(db));
+		mysql_close(db);
+		return NULL;
+	}
+	mysql_autocommit(db, 1);
+	mysql_set_character_set(db, "utf8mb4");
+	{
+		my_socket sock = mysql_get_socket(db);
+
+		if (sock != (my_socket)-1)
+			fcntl((int)sock, F_SETFD, FD_CLOEXEC);
+	}
+	return db;
+}
+
+static int db_live(MYSQL **db)
+{
+	if (*db != NULL && mysql_ping(*db) == 0)
+		return 0;
+	if (*db != NULL)
+		mysql_close(*db);
+	*db = open_db();
+	return *db == NULL ? -1 : 0;
+}
+
+static int log_event(MYSQL *db, const char *kind, int with_user, uint64_t user_id,
+		     int with_agent, uint64_t agent_id, int with_family, uint64_t family_id)
+{
+	MYSQL_STMT *st;
+	char sql[256];
+	int n;
+	unsigned long kind_len;
+	char user_null;
+	char agent_null;
+	char family_null;
+	MYSQL_BIND binds[4];
+
+	n = snprintf(sql, sizeof sql,
+		"INSERT INTO `%s`.communication_log "
+		"(event_kind, user_id, agent_id, family_id) VALUES (?, ?, ?, ?)",
+		game_database);
+	if (n < 0 || (size_t)n >= sizeof sql)
+		return -1;
+	st = mysql_stmt_init(db);
+	if (st == NULL)
+		return -1;
+	if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0) {
+		note("log: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	kind_len = (unsigned long)strlen(kind);
+	user_null = with_user ? 0 : 1;
+	agent_null = with_agent ? 0 : 1;
+	family_null = with_family ? 0 : 1;
+	memset(binds, 0, sizeof binds);
+	binds[0].buffer_type = MYSQL_TYPE_STRING;
+	binds[0].buffer = (void *)kind;
+	binds[0].buffer_length = kind_len;
+	binds[0].length = &kind_len;
+	binds[1].buffer_type = MYSQL_TYPE_LONGLONG;
+	binds[1].buffer = &user_id;
+	binds[1].is_unsigned = 1;
+	binds[1].is_null = &user_null;
+	binds[2].buffer_type = MYSQL_TYPE_LONGLONG;
+	binds[2].buffer = &agent_id;
+	binds[2].is_unsigned = 1;
+	binds[2].is_null = &agent_null;
+	binds[3].buffer_type = MYSQL_TYPE_LONGLONG;
+	binds[3].buffer = &family_id;
+	binds[3].is_unsigned = 1;
+	binds[3].is_null = &family_null;
+	if (mysql_stmt_bind_param(st, binds) != 0 || mysql_stmt_execute(st) != 0) {
+		note("log: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	mysql_stmt_close(st);
+	return 0;
+}
+
+static int role_kind(MYSQL *db, uint64_t user_id, uint16_t *kind_out)
+{
+	MYSQL_STMT *st;
+	MYSQL_BIND out;
+	char role[17];
+	unsigned long role_len = 0;
+	char role_null = 0;
+	uint64_t user = user_id;
+	uint64_t game = catalog_id;
+	MYSQL_BIND binds[2];
+	static const char sql[] =
+		"SELECT member_role FROM core.membership WHERE user_id = ? AND catalog_id = ?";
+
+	st = mysql_stmt_init(db);
+	if (st == NULL)
+		return -1;
+	if (mysql_stmt_prepare(st, sql, sizeof sql - 1) != 0) {
+		note("membership: %s\n", mysql_stmt_error(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	memset(binds, 0, sizeof binds);
+	binds[0].buffer_type = MYSQL_TYPE_LONGLONG;
+	binds[0].buffer = &user;
+	binds[0].is_unsigned = 1;
+	binds[1].buffer_type = MYSQL_TYPE_LONGLONG;
+	binds[1].buffer = &game;
+	binds[1].is_unsigned = 1;
+	memset(&out, 0, sizeof out);
+	memset(role, 0, sizeof role);
+	out.buffer_type = MYSQL_TYPE_STRING;
+	out.buffer = role;
+	out.buffer_length = sizeof role - 1;
+	out.length = &role_len;
+	out.is_null = &role_null;
+	if (mysql_stmt_bind_param(st, binds) != 0 || mysql_stmt_bind_result(st, &out) != 0 ||
+	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
+		note("membership: %s\n", mysql_stmt_error(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	if (mysql_stmt_fetch(st) != 0 || role_null || role_len == 0 || role_len >= sizeof role) {
+		mysql_stmt_close(st);
+		return 1;
+	}
+	role[role_len] = '\0';
+	mysql_stmt_close(st);
+	if (strcmp(role, "master") == 0)
+		*kind_out = PROTO_ACCOUNT_GAME_MASTER;
+	else if (strcmp(role, "member") == 0)
+		*kind_out = PROTO_ACCOUNT_PLAYER;
+	else
+		return 1;
+	return 0;
+}
+
+static int touch_active(MYSQL *db, uint64_t user_id);
+
+/* Profile idents are a letter, then letters, digits, or underscore.
+ * At most PROTO_USERNAME_MAX bytes. This is not a second password.
+ */
+static int name_ok(const char *text, unsigned long len)
+{
+	unsigned long i;
+
+	if (text == NULL || len == 0 || len > PROTO_USERNAME_MAX)
+		return 0;
+	if (!((text[0] >= 'A' && text[0] <= 'Z') ||
+	      (text[0] >= 'a' && text[0] <= 'z')))
+		return 0;
+	for (i = 1; i < len; i++) {
+		char c = text[i];
+
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		    (c >= '0' && c <= '9') || c == '_')
+			continue;
+		return 0;
+	}
+	return 1;
+}
+
+/* A spawn string is optional. Printable ASCII, 1..64 bytes.
+ * Anything else leaves the length at 0 so login still succeeds.
+ */
+static int spawn_ok(const char *text, unsigned long len)
+{
+	unsigned long i;
+
+	if (text == NULL || len == 0 || len > 64)
+		return 0;
+	for (i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)text[i];
+
+		if (c < 32 || c > 126)
+			return 0;
+	}
+	return 1;
+}
+
+static void take_name(struct job_result *result, const char *text,
+		      unsigned long len, int is_null)
+{
+	memset(result->display_name, 0, sizeof result->display_name);
+	result->name_len = 0;
+	if (is_null || !name_ok(text, len))
+		return;
+	memcpy(result->display_name, text, len);
+	result->name_len = (uint8_t)len;
+}
+
+static void take_spawn(struct job_result *result, const char *text,
+		       unsigned long len, int is_null)
+{
+	memset(result->spawn, 0, sizeof result->spawn);
+	result->spawn_len = 0;
+	if (is_null || !spawn_ok(text, len))
+		return;
+	memcpy(result->spawn, text, len);
+	result->spawn_len = (uint8_t)len;
+}
+
+/* 0 when the profile was applied, including a missing row.
+ * -1 on a database error. A missing row leaves the name and the
+ * spawn empty. A bad name or a bad spawn does not fail the login.
+ */
+static int load_player_profile(MYSQL *db, uint64_t user_id, struct job_result *result)
+{
+	MYSQL_STMT *st;
+	char sql[256];
+	char name[33];
+	char spawn[65];
+	unsigned long name_len = 0;
+	unsigned long spawn_len = 0;
+	char name_null = 0;
+	char spawn_null = 0;
+	MYSQL_BIND in;
+	MYSQL_BIND out[2];
+	int fetch;
+	int n;
+
+	result->identity_kind = (uint16_t)PROTO_IDENTITY_PLAYER;
+	n = snprintf(sql, sizeof sql,
+		"SELECT display_name, spawn_location FROM `%s`.player_profile "
+		"WHERE user_id = ?",
+		game_database);
+	if (n < 0 || (size_t)n >= sizeof sql)
+		return -1;
+	st = mysql_stmt_init(db);
+	if (st == NULL)
+		return -1;
+	if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0) {
+		note("login: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	memset(&in, 0, sizeof in);
+	in.buffer_type = MYSQL_TYPE_LONGLONG;
+	in.buffer = &user_id;
+	in.is_unsigned = 1;
+	memset(out, 0, sizeof out);
+	memset(name, 0, sizeof name);
+	memset(spawn, 0, sizeof spawn);
+	out[0].buffer_type = MYSQL_TYPE_STRING;
+	out[0].buffer = name;
+	out[0].buffer_length = sizeof name;
+	out[0].length = &name_len;
+	out[0].is_null = &name_null;
+	out[1].buffer_type = MYSQL_TYPE_STRING;
+	out[1].buffer = spawn;
+	out[1].buffer_length = sizeof spawn;
+	out[1].length = &spawn_len;
+	out[1].is_null = &spawn_null;
+	if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_bind_result(st, out) != 0 ||
+	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
+		note("login: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	fetch = mysql_stmt_fetch(st);
+	if (fetch == 1) {
+		note("login: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	mysql_stmt_close(st);
+	if (fetch == MYSQL_NO_DATA)
+		return 0;
+	if (fetch != 0 && fetch != MYSQL_DATA_TRUNCATED)
+		return -1;
+	take_name(result, name, name_len, name_null);
+	take_spawn(result, spawn, spawn_len, spawn_null);
+	return 0;
+}
+
+/* 0 a profile row was applied. 1 no row. -1 database error.
+ * The caller keeps agent.agent_name when this returns 1.
+ */
+static int load_agent_profile(MYSQL *db, uint64_t agent_id, struct job_result *result)
+{
+	MYSQL_STMT *st;
+	char sql[256];
+	char name[33];
+	char spawn[65];
+	unsigned long name_len = 0;
+	unsigned long spawn_len = 0;
+	char name_null = 0;
+	char spawn_null = 0;
+	MYSQL_BIND in;
+	MYSQL_BIND out[2];
+	int fetch;
+	int n;
+
+	result->identity_kind = (uint16_t)PROTO_IDENTITY_AGENT;
+	n = snprintf(sql, sizeof sql,
+		"SELECT agent_name, spawn_location FROM `%s`.agent_profile "
+		"WHERE agent_id = ?",
+		game_database);
+	if (n < 0 || (size_t)n >= sizeof sql)
+		return -1;
+	st = mysql_stmt_init(db);
+	if (st == NULL)
+		return -1;
+	if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0) {
+		note("login: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	memset(&in, 0, sizeof in);
+	in.buffer_type = MYSQL_TYPE_LONGLONG;
+	in.buffer = &agent_id;
+	in.is_unsigned = 1;
+	memset(out, 0, sizeof out);
+	memset(name, 0, sizeof name);
+	memset(spawn, 0, sizeof spawn);
+	out[0].buffer_type = MYSQL_TYPE_STRING;
+	out[0].buffer = name;
+	out[0].buffer_length = sizeof name;
+	out[0].length = &name_len;
+	out[0].is_null = &name_null;
+	out[1].buffer_type = MYSQL_TYPE_STRING;
+	out[1].buffer = spawn;
+	out[1].buffer_length = sizeof spawn;
+	out[1].length = &spawn_len;
+	out[1].is_null = &spawn_null;
+	if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_bind_result(st, out) != 0 ||
+	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
+		note("login: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	fetch = mysql_stmt_fetch(st);
+	if (fetch == 1) {
+		note("login: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	mysql_stmt_close(st);
+	if (fetch == MYSQL_NO_DATA)
+		return 1;
+	if (fetch != 0 && fetch != MYSQL_DATA_TRUNCATED)
+		return -1;
+	take_name(result, name, name_len, name_null);
+	take_spawn(result, spawn, spawn_len, spawn_null);
+	return 0;
+}
+
+/* 0 the roster fits, including an empty roster. 1 more than
+ * COMM_ROSTER_CAP rows. -1 a database error. The rows stay in
+ * this process. They are not spawned.
+ */
+static int load_roster(MYSQL *db, uint64_t family_id, struct job_result *result)
+{
+	MYSQL_STMT *st;
+	char sql[256];
+	char actor_name[33];
+	char caste[33];
+	unsigned long name_len = 0;
+	unsigned long caste_len = 0;
+	char name_null = 0;
+	char caste_null = 0;
+	char base_null = 0;
+	char single_null = 0;
+	uint64_t actor_base = 0;
+	unsigned char singleton = 0;
+	MYSQL_BIND in;
+	MYSQL_BIND out[4];
+	my_ulonglong rows;
+	int fetch;
+	int n;
+
+	result->roster_n = 0;
+	n = snprintf(sql, sizeof sql,
+		"SELECT actor_base, actor_name, caste, singleton "
+		"FROM `%s`.family_actor WHERE family_id = ? ORDER BY id",
+		game_database);
+	if (n < 0 || (size_t)n >= sizeof sql)
+		return -1;
+	st = mysql_stmt_init(db);
+	if (st == NULL)
+		return -1;
+	if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0) {
+		note("login: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	memset(&in, 0, sizeof in);
+	in.buffer_type = MYSQL_TYPE_LONGLONG;
+	in.buffer = &family_id;
+	in.is_unsigned = 1;
+	memset(out, 0, sizeof out);
+	out[0].buffer_type = MYSQL_TYPE_LONGLONG;
+	out[0].buffer = &actor_base;
+	out[0].is_unsigned = 1;
+	out[0].is_null = &base_null;
+	out[1].buffer_type = MYSQL_TYPE_STRING;
+	out[1].buffer = actor_name;
+	out[1].buffer_length = sizeof actor_name;
+	out[1].length = &name_len;
+	out[1].is_null = &name_null;
+	out[2].buffer_type = MYSQL_TYPE_STRING;
+	out[2].buffer = caste;
+	out[2].buffer_length = sizeof caste;
+	out[2].length = &caste_len;
+	out[2].is_null = &caste_null;
+	out[3].buffer_type = MYSQL_TYPE_TINY;
+	out[3].buffer = &singleton;
+	out[3].is_unsigned = 1;
+	out[3].is_null = &single_null;
+	if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_bind_result(st, out) != 0 ||
+	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
+		note("login: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	rows = mysql_stmt_num_rows(st);
+	if (rows > COMM_ROSTER_CAP) {
+		mysql_stmt_close(st);
+		return 1;
+	}
+	for (;;) {
+		struct comm_member *member;
+
+		memset(actor_name, 0, sizeof actor_name);
+		memset(caste, 0, sizeof caste);
+		actor_base = 0;
+		singleton = 0;
+		name_len = 0;
+		caste_len = 0;
+		name_null = 0;
+		caste_null = 0;
+		base_null = 0;
+		single_null = 0;
+		fetch = mysql_stmt_fetch(st);
+		if (fetch == MYSQL_NO_DATA)
+			break;
+		if (fetch != 0 && fetch != MYSQL_DATA_TRUNCATED) {
+			note("login: errno %d\n", mysql_stmt_errno(st));
+			mysql_stmt_close(st);
+			return -1;
+		}
+		if (fetch == MYSQL_DATA_TRUNCATED || base_null || name_null || caste_null ||
+		    single_null || actor_base < 1 || singleton > 1 ||
+		    !name_ok(actor_name, name_len) || !name_ok(caste, caste_len) ||
+		    result->roster_n >= COMM_ROSTER_CAP) {
+			mysql_stmt_close(st);
+			return -1;
+		}
+		member = &result->roster[result->roster_n];
+		memset(member, 0, sizeof *member);
+		member->actor_base = actor_base;
+		member->singleton = singleton;
+		memcpy(member->actor_name, actor_name, name_len);
+		memcpy(member->caste, caste, caste_len);
+		result->roster_n++;
+	}
+	mysql_stmt_close(st);
+	return 0;
+}
+
+static int match_key(MYSQL *db, const char *hash, struct job_result *result)
+{
+	MYSQL_STMT *st;
+	MYSQL_BIND in;
+	MYSQL_BIND out[4];
+	char sql[256];
+	char stored[256];
+	unsigned long stored_len = 0;
+	unsigned long hash_len;
+	uint64_t user_id = 0;
+	unsigned char non_expiring = 0;
+	uint64_t expires = 0;
+	char user_null = 0;
+	char hash_null = 0;
+	char non_null = 0;
+	char exp_null = 0;
+	int fetch;
+	int n;
+	uint16_t kind = 0;
+	time_t now;
+
+	memset(result, 0, sizeof *result);
+	n = snprintf(sql, sizeof sql,
+		"SELECT user_id, key_hash, non_expiring, UNIX_TIMESTAMP(expires_at) "
+		"FROM `%s`.active_player WHERE key_hash = ?",
+		game_database);
+	if (n < 0 || (size_t)n >= sizeof sql)
+		return -1;
+	st = mysql_stmt_init(db);
+	if (st == NULL)
+		return -1;
+	if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0) {
+		note("login: %s\n", mysql_stmt_error(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	hash_len = 64;
+	memset(&in, 0, sizeof in);
+	in.buffer_type = MYSQL_TYPE_STRING;
+	in.buffer = (void *)hash;
+	in.buffer_length = hash_len;
+	in.length = &hash_len;
+	memset(out, 0, sizeof out);
+	memset(stored, 0, sizeof stored);
+	out[0].buffer_type = MYSQL_TYPE_LONGLONG;
+	out[0].buffer = &user_id;
+	out[0].is_unsigned = 1;
+	out[0].is_null = &user_null;
+	out[1].buffer_type = MYSQL_TYPE_STRING;
+	out[1].buffer = stored;
+	out[1].buffer_length = sizeof stored;
+	out[1].length = &stored_len;
+	out[1].is_null = &hash_null;
+	out[2].buffer_type = MYSQL_TYPE_TINY;
+	out[2].buffer = &non_expiring;
+	out[2].is_unsigned = 1;
+	out[2].is_null = &non_null;
+	out[3].buffer_type = MYSQL_TYPE_LONGLONG;
+	out[3].buffer = &expires;
+	out[3].is_unsigned = 1;
+	out[3].is_null = &exp_null;
+	if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_bind_result(st, out) != 0 ||
+	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
+		note("login: %s\n", mysql_stmt_error(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	fetch = mysql_stmt_fetch(st);
+	if (fetch == 1) {
+		note("login: %s\n", mysql_stmt_error(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	mysql_stmt_close(st);
+	if (fetch != 0 || user_null || hash_null || user_id == 0 ||
+	    !hash_matches(hash_null ? NULL : stored, hash_null ? 0 : stored_len, hash)) {
+		log_event(db, "denial", 0, 0, 0, 0, 0, 0);
+		result->reason = "unknown key";
+		return 0;
+	}
+	if (non_null || non_expiring != 0) {
+		log_event(db, "denial", 0, 0, 0, 0, 0, 0);
+		result->account_id = user_id;
+		result->reason = "non-expiring";
+		return 0;
+	}
+	now = time(NULL);
+	if (exp_null || now < 0 || expires <= (uint64_t)now) {
+		log_event(db, "denial", 0, 0, 0, 0, 0, 0);
+		result->account_id = user_id;
+		result->reason = "expired";
+		return 0;
+	}
+	{
+		int role = role_kind(db, user_id, &kind);
+
+		if (role != 0) {
+			log_event(db, "denial", 0, 0, 0, 0, 0, 0);
+			result->account_id = user_id;
+			result->reason = role < 0 ? "database down" : "not a member";
+			return 0;
+		}
+	}
+	result->account_id = user_id;
+	result->kind = kind;
+	if (load_player_profile(db, user_id, result) != 0) {
+		result->reason = "database down";
+		return -1;
+	}
+	if (log_event(db, "connection", 1, user_id, 0, 0, 0, 0) != 0) {
+		result->reason = "database down";
+		return -1;
+	}
+	/* The join row may carry a longer expiry. The live window is
+	 * COMM_IDLE_SEC, refreshed again by a heartbeat. HELLO reports
+	 * that window. A failed update leaves the stored expiry in HELLO.
+	 */
+	if (touch_active(db, user_id) == 0) {
+		now = time(NULL);
+		if (now > 0)
+			expires = (uint64_t)now + COMM_IDLE_SEC;
+	} else {
+		note("expiry was not refreshed\n");
+	}
+	result->accept = 1;
+	result->account_id = user_id;
+	result->kind = kind;
+	result->expires_unix = expires;
+	note("catalog %llu user %llu connected\n",
+		(unsigned long long)catalog_id, (unsigned long long)user_id);
+	return 0;
+}
+
+/* Agent keys do not expire. The wire account id is shifted so it
+ * cannot collide with a player user id. The log stores the table id.
+ */
+static int match_agent(MYSQL *db, const char *hash, struct job_result *result)
+{
+	MYSQL_STMT *st;
+	MYSQL_BIND in;
+	MYSQL_BIND out[3];
+	char sql[256];
+	char stored[256];
+	char agent_name[33];
+	unsigned long stored_len = 0;
+	unsigned long name_len = 0;
+	unsigned long hash_len;
+	uint64_t agent_id = 0;
+	char id_null = 0;
+	char hash_null = 0;
+	char name_null = 0;
+	int fetch;
+	int n;
+
+	memset(result, 0, sizeof *result);
+	n = snprintf(sql, sizeof sql,
+		"SELECT id, key_hash, agent_name FROM `%s`.agent WHERE key_hash = ?",
+		game_database);
+	if (n < 0 || (size_t)n >= sizeof sql)
+		return -1;
+	st = mysql_stmt_init(db);
+	if (st == NULL)
+		return -1;
+	if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0) {
+		note("login: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	hash_len = 64;
+	memset(&in, 0, sizeof in);
+	in.buffer_type = MYSQL_TYPE_STRING;
+	in.buffer = (void *)hash;
+	in.buffer_length = hash_len;
+	in.length = &hash_len;
+	memset(out, 0, sizeof out);
+	memset(stored, 0, sizeof stored);
+	memset(agent_name, 0, sizeof agent_name);
+	out[0].buffer_type = MYSQL_TYPE_LONGLONG;
+	out[0].buffer = &agent_id;
+	out[0].is_unsigned = 1;
+	out[0].is_null = &id_null;
+	out[1].buffer_type = MYSQL_TYPE_STRING;
+	out[1].buffer = stored;
+	out[1].buffer_length = sizeof stored;
+	out[1].length = &stored_len;
+	out[1].is_null = &hash_null;
+	out[2].buffer_type = MYSQL_TYPE_STRING;
+	out[2].buffer = agent_name;
+	out[2].buffer_length = sizeof agent_name;
+	out[2].length = &name_len;
+	out[2].is_null = &name_null;
+	if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_bind_result(st, out) != 0 ||
+	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
+		note("login: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	fetch = mysql_stmt_fetch(st);
+	if (fetch == 1) {
+		note("login: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		explicit_bzero(stored, sizeof stored);
+		return -1;
+	}
+	mysql_stmt_close(st);
+	if (fetch != 0 || id_null || hash_null || agent_id == 0 ||
+	    !hash_matches(hash_null ? NULL : stored, hash_null ? 0 : stored_len, hash)) {
+		explicit_bzero(stored, sizeof stored);
+		log_event(db, "denial", 0, 0, 0, 0, 0, 0);
+		result->reason = "unknown key";
+		return 0;
+	}
+	explicit_bzero(stored, sizeof stored);
+	if (agent_id >= PROTO_AGENT_ACTOR_BASE) {
+		log_event(db, "denial", 0, 0, 1, agent_id, 0, 0);
+		result->reason = "agent id";
+		return 0;
+	}
+	result->agent = 1;
+	result->account_id = PROTO_AGENT_ACTOR_BASE + agent_id;
+	result->kind = (uint16_t)PROTO_ACCOUNT_AGENT;
+	result->expires_unix = 0;
+	{
+		int profile = load_agent_profile(db, agent_id, result);
+
+		if (profile < 0) {
+			result->reason = "database down";
+			return -1;
+		}
+		/* No profile row: the table name is the display name.
+		 * The spawn stays empty.
+		 */
+		if (profile > 0)
+			take_name(result, agent_name, name_len, name_null);
+	}
+	if (log_event(db, "connection", 0, 0, 1, agent_id, 0, 0) != 0) {
+		result->reason = "database down";
+		return -1;
+	}
+	result->accept = 1;
+	note("catalog %llu agent %llu connected\n",
+		(unsigned long long)catalog_id, (unsigned long long)agent_id);
+	return 0;
+}
+
+/* One family socket. The roster is kept on the connection and is
+ * not written to the control region. More than COMM_ROSTER_CAP
+ * rows denies the login and does not write a connection row.
+ */
+static int match_family(MYSQL *db, const char *hash, struct job_result *result)
+{
+	MYSQL_STMT *st;
+	MYSQL_BIND in;
+	MYSQL_BIND out[4];
+	char sql[256];
+	char stored[256];
+	char family_name[33];
+	char spawn[65];
+	unsigned long stored_len = 0;
+	unsigned long name_len = 0;
+	unsigned long spawn_len = 0;
+	unsigned long hash_len;
+	uint64_t family_id = 0;
+	char id_null = 0;
+	char hash_null = 0;
+	char name_null = 0;
+	char spawn_null = 0;
+	int fetch;
+	int n;
+	int roster;
+
+	memset(result, 0, sizeof *result);
+	n = snprintf(sql, sizeof sql,
+		"SELECT id, key_hash, family_name, spawn_location "
+		"FROM `%s`.family WHERE key_hash = ?",
+		game_database);
+	if (n < 0 || (size_t)n >= sizeof sql)
+		return -1;
+	st = mysql_stmt_init(db);
+	if (st == NULL)
+		return -1;
+	if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0) {
+		note("login: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	hash_len = 64;
+	memset(&in, 0, sizeof in);
+	in.buffer_type = MYSQL_TYPE_STRING;
+	in.buffer = (void *)hash;
+	in.buffer_length = hash_len;
+	in.length = &hash_len;
+	memset(out, 0, sizeof out);
+	memset(stored, 0, sizeof stored);
+	memset(family_name, 0, sizeof family_name);
+	memset(spawn, 0, sizeof spawn);
+	out[0].buffer_type = MYSQL_TYPE_LONGLONG;
+	out[0].buffer = &family_id;
+	out[0].is_unsigned = 1;
+	out[0].is_null = &id_null;
+	out[1].buffer_type = MYSQL_TYPE_STRING;
+	out[1].buffer = stored;
+	out[1].buffer_length = sizeof stored;
+	out[1].length = &stored_len;
+	out[1].is_null = &hash_null;
+	out[2].buffer_type = MYSQL_TYPE_STRING;
+	out[2].buffer = family_name;
+	out[2].buffer_length = sizeof family_name;
+	out[2].length = &name_len;
+	out[2].is_null = &name_null;
+	out[3].buffer_type = MYSQL_TYPE_STRING;
+	out[3].buffer = spawn;
+	out[3].buffer_length = sizeof spawn;
+	out[3].length = &spawn_len;
+	out[3].is_null = &spawn_null;
+	if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_bind_result(st, out) != 0 ||
+	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
+		note("login: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	fetch = mysql_stmt_fetch(st);
+	if (fetch == 1) {
+		note("login: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		explicit_bzero(stored, sizeof stored);
+		return -1;
+	}
+	mysql_stmt_close(st);
+	if (fetch != 0 || id_null || hash_null || family_id == 0 ||
+	    !hash_matches(hash_null ? NULL : stored, hash_null ? 0 : stored_len, hash)) {
+		explicit_bzero(stored, sizeof stored);
+		log_event(db, "denial", 0, 0, 0, 0, 0, 0);
+		result->reason = "unknown key";
+		return 0;
+	}
+	explicit_bzero(stored, sizeof stored);
+	if (family_id >= PROTO_AGENT_ACTOR_BASE - PROTO_FAMILY_ACTOR_BASE) {
+		log_event(db, "denial", 0, 0, 0, 0, 1, family_id);
+		result->reason = "family id";
+		return 0;
+	}
+	result->family = 1;
+	result->family_table_id = family_id;
+	result->account_id = PROTO_FAMILY_ACTOR_BASE + family_id;
+	result->kind = (uint16_t)PROTO_ACCOUNT_FAMILY;
+	result->identity_kind = (uint16_t)PROTO_IDENTITY_FAMILY;
+	result->expires_unix = 0;
+	take_name(result, family_name, name_len, name_null);
+	take_spawn(result, spawn, spawn_len, spawn_null);
+	roster = load_roster(db, family_id, result);
+	if (roster > 0) {
+		log_event(db, "denial", 0, 0, 0, 0, 0, 0);
+		result->reason = "roster full";
+		result->roster_n = 0;
+		return 0;
+	}
+	if (roster != 0) {
+		result->reason = "database down";
+		result->roster_n = 0;
+		return -1;
+	}
+	if (log_event(db, "connection", 0, 0, 0, 0, 1, family_id) != 0) {
+		result->reason = "database down";
+		return -1;
+	}
+	result->accept = 1;
+	note("catalog %llu family %llu connected\n",
+		(unsigned long long)catalog_id, (unsigned long long)family_id);
+	return 0;
+}
+
+static int delete_active(MYSQL *db, uint64_t user_id)
+{
+	MYSQL_STMT *st;
+	char sql[128];
+	int n;
+	MYSQL_BIND bind;
+
+	n = snprintf(sql, sizeof sql,
+		"DELETE FROM `%s`.active_player WHERE user_id = ?",
+		game_database);
+	if (n < 0 || (size_t)n >= sizeof sql)
+		return -1;
+	st = mysql_stmt_init(db);
+	if (st == NULL)
+		return -1;
+	if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0) {
+		note("delete active: %s\n", mysql_stmt_error(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	memset(&bind, 0, sizeof bind);
+	bind.buffer_type = MYSQL_TYPE_LONGLONG;
+	bind.buffer = &user_id;
+	bind.is_unsigned = 1;
+	if (mysql_stmt_bind_param(st, &bind) != 0 || mysql_stmt_execute(st) != 0) {
+		note("delete active: %s\n", mysql_stmt_error(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	mysql_stmt_close(st);
+	return 0;
+}
+
+/* Sliding window for a live connection. Login still checks the
+ * stored expiry exactly as before. This statement does not log.
+ */
+static int touch_active(MYSQL *db, uint64_t user_id)
+{
+	MYSQL_STMT *st;
+	char sql[192];
+	int n;
+	MYSQL_BIND bind;
+
+	n = snprintf(sql, sizeof sql,
+		"UPDATE `%s`.active_player SET expires_at = "
+		"UTC_TIMESTAMP() + INTERVAL %d SECOND WHERE user_id = ?",
+		game_database, COMM_IDLE_SEC);
+	if (n < 0 || (size_t)n >= sizeof sql)
+		return -1;
+	st = mysql_stmt_init(db);
+	if (st == NULL)
+		return -1;
+	if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0) {
+		note("touch active: %s\n", mysql_stmt_error(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	memset(&bind, 0, sizeof bind);
+	bind.buffer_type = MYSQL_TYPE_LONGLONG;
+	bind.buffer = &user_id;
+	bind.is_unsigned = 1;
+	if (mysql_stmt_bind_param(st, &bind) != 0 || mysql_stmt_execute(st) != 0) {
+		note("touch active: %s\n", mysql_stmt_error(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	mysql_stmt_close(st);
+	return 0;
+}
+
+static const char *disconnect_kind(int reason)
+{
+	switch (reason) {
+	case COMM_DISC_IDLE:
+		return "disconnect_idle";
+	case COMM_DISC_EXPIRY:
+		return "disconnect_expiry";
+	case COMM_DISC_ERROR:
+		return "disconnect_error";
+	case COMM_DISC_SECOND_LOGIN:
+		return "disconnect_second_login";
+	case COMM_DISC_KICK:
+		return "disconnect_kick";
+	default:
+		return "disconnect_client";
+	}
+}
+
+static int run_job(MYSQL **db, int kind, const char *hash, uint64_t user, int reason,
+		   struct job_result *result)
+{
+	memset(result, 0, sizeof *result);
+	if (db_live(db) != 0) {
+		if (kind == JOB_TOUCH)
+			note("expiry was not refreshed\n");
+		else if (kind == JOB_AUTH)
+			result->reason = "database down";
+		else if (kind == JOB_DISC || kind == JOB_DISC_KEEP)
+			note("disconnection was not logged\n");
+		return 0;
+	}
+	if (kind == JOB_DENIAL) {
+		log_event(*db, "denial", 0, 0, 0, 0, 0, 0);
+		return 0;
+	}
+	if (kind == JOB_DISC || kind == JOB_DISC_KEEP) {
+		const char *event;
+		int agent = user >= PROTO_AGENT_ACTOR_BASE;
+		uint64_t agent_id = agent ? user - PROTO_AGENT_ACTOR_BASE : 0;
+
+		/* A full server still uses the older kind. It is not a
+		 * second login and it did not hold a slot.
+		 */
+		if (kind == JOB_DISC_KEEP && reason != COMM_DISC_SECOND_LOGIN)
+			event = "disconnection";
+		else
+			event = disconnect_kind(reason);
+		if (agent) {
+			if (log_event(*db, event, 0, 0, 1, agent_id, 0, 0) != 0)
+				note("disconnection was not logged\n");
+		} else if (user >= PROTO_FAMILY_ACTOR_BASE) {
+			uint64_t family_id = user - PROTO_FAMILY_ACTOR_BASE;
+
+			if (log_event(*db, event, 0, 0, 0, 0, 1, family_id) != 0)
+				note("disconnection was not logged\n");
+		} else {
+			if (log_event(*db, event, 1, user, 0, 0, 0, 0) != 0)
+				note("disconnection was not logged\n");
+			if (kind == JOB_DISC && delete_active(*db, user) != 0)
+				note("active_player row was not deleted\n");
+		}
+		return 0;
+	}
+	if (kind == JOB_TOUCH) {
+		if (touch_active(*db, user) != 0)
+			note("expiry was not refreshed\n");
+		return 0;
+	}
+	if (reason == PROTO_LOGIN_AGENT) {
+		if (match_agent(*db, hash, result) != 0) {
+			log_event(*db, "denial", 0, 0, 0, 0, 0, 0);
+			if (result->reason == NULL)
+				result->reason = "database down";
+		}
+		return 0;
+	}
+	if (reason == PROTO_LOGIN_AGENT_FAMILY) {
+		if (match_family(*db, hash, result) != 0) {
+			log_event(*db, "denial", 0, 0, 0, 0, 0, 0);
+			if (result->reason == NULL)
+				result->reason = "database down";
+		}
+		return 0;
+	}
+	if (match_key(*db, hash, result) != 0) {
+		log_event(*db, "denial", 0, 0, 0, 0, 0, 0);
+		if (result->reason == NULL)
+			result->reason = "database down";
+		return 0;
+	}
+	return 0;
+}
+
+/* One statement for the whole table. game_database passed ident_ok.
+ * A per-user delete still runs on a normal disconnect. This runs
+ * when the process starts and when it is signalled to stop, so a
+ * stop or restart does not leave join keys behind.
+ */
+static int clear_active(MYSQL **db)
+{
+	char sql[80];
+	int n;
+	my_ulonglong rows;
+
+	if (db_live(db) != 0) {
+		note("active_player was not cleared\n");
+		return -1;
+	}
+	n = snprintf(sql, sizeof sql, "DELETE FROM `%s`.active_player", game_database);
+	if (n < 0 || (size_t)n >= sizeof sql || mysql_query(*db, sql) != 0) {
+		note("active_player was not cleared\n");
+		return -1;
+	}
+	rows = mysql_affected_rows(*db);
+	if (rows > 0)
+		note("cleared %llu active_player rows\n",
+			(unsigned long long)rows);
+	return 0;
+}
+
+static void *logging_thread(void *unused)
+{
+	MYSQL *db = NULL;
+
+	(void)unused;
+	mysql_thread_init();
+	clear_active(&db);
+	atomic_store(&active_ready, 1);
+	for (;;) {
+		int kind;
+		int reason;
+		char hash[65];
+		uint64_t user;
+		struct job_result result;
+
+		pthread_mutex_lock(&job_mu);
+		while (!job_posted && !atomic_load(&comm_stop))
+			pthread_cond_wait(&job_cv, &job_mu);
+		if (!job_posted) {
+			pthread_mutex_unlock(&job_mu);
+			clear_active(&db);
+			if (db != NULL)
+				mysql_close(db);
+			mysql_thread_end();
+			atomic_store(&active_cleared, 1);
+			return NULL;
+		}
+		kind = job_kind;
+		reason = job_reason;
+		memcpy(hash, job_hash, sizeof hash);
+		user = job_user;
+		job_posted = 0;
+		pthread_mutex_unlock(&job_mu);
+
+		run_job(&db, kind, hash, user, reason, &result);
+
+		pthread_mutex_lock(&job_mu);
+		job_result = result;
+		job_ready = 1;
+		pthread_cond_signal(&done_cv);
+		pthread_mutex_unlock(&job_mu);
+	}
+}
+
+static int submit_job(int kind, const char *hash, uint64_t user, int reason,
+		      struct job_result *result)
+{
+	pthread_mutex_lock(&job_mu);
+	while (job_posted || job_ready)
+		pthread_cond_wait(&done_cv, &job_mu);
+	job_kind = kind;
+	job_reason = reason;
+	memset(job_hash, 0, sizeof job_hash);
+	if (hash != NULL)
+		memcpy(job_hash, hash, 65);
+	job_user = user;
+	job_ready = 0;
+	job_posted = 1;
+	pthread_cond_signal(&job_cv);
+	while (!job_ready)
+		pthread_cond_wait(&done_cv, &job_mu);
+	if (result != NULL)
+		*result = job_result;
+	job_ready = 0;
+	pthread_cond_signal(&done_cv);
+	pthread_mutex_unlock(&job_mu);
+	return 0;
+}
+
+static int send_hello(int fd, const struct job_result *result)
+{
+	struct proto_frame frame;
+	struct proto_view_hello hello;
+	uint8_t msg[sizeof frame + sizeof hello];
+
+	memset(&frame, 0, sizeof frame);
+	memset(&hello, 0, sizeof hello);
+	frame.magic = PROTO_VIEW_MAGIC;
+	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+	frame.type = PROTO_VIEW_HELLO;
+	frame.nbytes = (uint32_t)sizeof hello;
+	hello.token.account_id = result->account_id;
+	hello.token.kind = result->kind;
+	hello.token.expires_unix = result->expires_unix;
+	hello.game_id = catalog_id;
+	if (result->name_len > 0 && result->name_len <= PROTO_USERNAME_MAX) {
+		hello.name_len = result->name_len;
+		memcpy(hello.name, result->display_name, result->name_len);
+	}
+	memcpy(msg, &frame, sizeof frame);
+	memcpy(msg + sizeof frame, &hello, sizeof hello);
+	return write_full(fd, msg, sizeof msg);
+}
+
+static int send_view(int fd, uint16_t type, const void *payload, uint32_t nbytes)
+{
+	struct proto_frame frame;
+
+	memset(&frame, 0, sizeof frame);
+	frame.magic = PROTO_VIEW_MAGIC;
+	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+	frame.type = type;
+	frame.nbytes = nbytes;
+	if (write_full(fd, &frame, sizeof frame) != 0)
+		return -1;
+	return write_full(fd, payload, nbytes);
+}
+
+static int send_actions(int fd, const struct proto_map_chunk *image, uint64_t observer);
+
+/* sent_gen receives the generation of the copy that was written.
+ * The caller stores that, not a later load, so a move during the
+ * send is still delivered on the next pass.
+ */
+static const struct proto_map5_tail *map5_tail(const unsigned char *image,
+					      const struct proto_map_chunk *chunk)
+{
+	size_t off = sizeof *chunk +
+		     (size_t)chunk->cell_count * sizeof(struct proto_map_cell) +
+		     (size_t)PROTO_MAP5_OBJECT_CAP * sizeof(struct proto_map_object);
+
+	return (const struct proto_map5_tail *)(image + off);
+}
+
+static int map_image_ok(const struct proto_map_chunk *chunk, size_t image_n,
+			size_t tail, size_t need)
+{
+	(void)tail;
+	(void)need;
+	if (chunk->magic != PROTO_MAP5_MAGIC || chunk->version != (uint16_t)PROTO_MAP5_VERSION)
+		return 0;
+	if (chunk->cell_count > PROTO_VIEW_MAX_CELLS ||
+	    chunk->object_count > PROTO_MAP5_OBJECT_CAP)
+		return 0;
+	return image_n == proto_map5_image_bytes(chunk->cell_count);
+}
+
+/* RESULT frames for this account. Other actors stay on their own sockets. */
+static int send_ruleset5_results(int fd, const unsigned char *image,
+				 const struct proto_map_chunk *chunk, uint64_t observer)
+{
+	const struct proto_map5_tail *tail;
+	const struct proto_map5_pub *pubs;
+	const struct proto_map5_result *results;
+	uint32_t i;
+
+	if (chunk->magic != PROTO_MAP5_MAGIC || observer == 0)
+		return 0;
+	tail = map5_tail(image, chunk);
+	if (tail->result_count > PROTO_MAP5_RESULT_CAP || tail->pub_count > PROTO_MAP5_OBJECT_CAP)
+		return -1;
+	pubs = (const struct proto_map5_pub *)(tail + 1);
+	results = (const struct proto_map5_result *)(pubs + PROTO_MAP5_OBJECT_CAP);
+	for (i = 0; i < tail->result_count; i++) {
+		struct proto_view_result body;
+
+		if (results[i].actor_id != observer)
+			continue;
+		memset(&body, 0, sizeof body);
+		body.seq = results[i].seq;
+		body.actor_id = results[i].actor_id;
+		body.target_id = results[i].target_id;
+		body.action_id = results[i].action_id;
+		body.result_code = results[i].result_code;
+		body.detail = results[i].detail;
+		if (send_view(fd, PROTO_VIEW_RESULT, &body, (uint32_t)sizeof body) != 0)
+			return -1;
+	}
+	return 0;
+}
+
+/* Bytes after the object list. Not a frame. count, then each name. */
+static int send_name_table(int fd, const unsigned char *image,
+			   const struct proto_map_chunk *chunk)
+{
+	const struct proto_map5_tail *tail;
+	const struct proto_map5_pub *pubs;
+	struct proto_view_names hdr;
+	uint32_t i;
+	uint32_t n = 0;
+
+	tail = map5_tail(image, chunk);
+	if (tail->pub_count > PROTO_MAP5_OBJECT_CAP)
+		return -1;
+	pubs = (const struct proto_map5_pub *)(tail + 1);
+	for (i = 0; i < tail->pub_count; i++) {
+		if (pubs[i].name_len > 0 && pubs[i].name_len <= PROTO_VIEW_NAME_MAX)
+			n++;
+	}
+	memset(&hdr, 0, sizeof hdr);
+	hdr.count = n;
+	if (write_full(fd, &hdr, sizeof hdr) != 0)
+		return -1;
+	for (i = 0; i < tail->pub_count; i++) {
+		struct proto_view_name name;
+		unsigned char pad[4];
+		uint16_t len;
+		size_t pad_n;
+
+		len = pubs[i].name_len;
+		if (len == 0 || len > PROTO_VIEW_NAME_MAX)
+			continue;
+		memset(&name, 0, sizeof name);
+		memset(pad, 0, sizeof pad);
+		name.object_id = pubs[i].object_id;
+		name.len = len;
+		if (write_full(fd, &name, sizeof name) != 0 ||
+		    write_full(fd, pubs[i].name, len) != 0)
+			return -1;
+		pad_n = (4u - ((size_t)len % 4u)) % 4u;
+		if (pad_n != 0 && write_full(fd, pad, pad_n) != 0)
+			return -1;
+	}
+	return 0;
+}
+
+/* Live prefix of the cache affordance block. Another actor's
+ * entire DEPOSIT, KICK, DESTROY, CREATE, MODIFY_TERRAIN, PAUSE,
+ * UNPAUSE, TRACE_MODE, and TRACE_TARGET action is omitted.
+ * action_count is the number of action records written, then
+ * those records. This daemon does not decide which of the
+ * remaining targets are legal.
+ */
+static int send_affords(int fd, const unsigned char *image, const struct proto_map_chunk *chunk,
+			uint64_t observer)
+{
+	const struct proto_map5_tail *tail;
+	const struct proto_map5_pub *pubs;
+	const struct proto_map5_result *results;
+	const struct proto_map5_affords *map;
+	struct proto_view_affords hdr;
+	uint8_t keep[PROTO_MAP5_AFFORD_ACTORS][PROTO_MAP5_AFFORD_ACTIONS];
+	uint16_t keep_n[PROTO_MAP5_AFFORD_ACTORS];
+	uint32_t actors = 0;
+	uint32_t a;
+
+	if (chunk->magic != PROTO_MAP5_MAGIC)
+		return -1;
+	tail = map5_tail(image, chunk);
+	if (tail->pub_count > PROTO_MAP5_OBJECT_CAP || tail->result_count > PROTO_MAP5_RESULT_CAP)
+		return -1;
+	pubs = (const struct proto_map5_pub *)(tail + 1);
+	results = (const struct proto_map5_result *)(pubs + PROTO_MAP5_OBJECT_CAP);
+	map = (const struct proto_map5_affords *)(results + PROTO_MAP5_RESULT_CAP);
+	if (map->actor_count > PROTO_MAP5_AFFORD_ACTORS)
+		return -1;
+	memset(keep, 0, sizeof keep);
+	memset(keep_n, 0, sizeof keep_n);
+	for (a = 0; a < map->actor_count; a++) {
+		const struct proto_map5_afford_actor *actor = &map->actors[a];
+		uint32_t i;
+
+		if (actor->action_count > PROTO_MAP5_AFFORD_ACTIONS)
+			return -1;
+		for (i = 0; i < actor->action_count; i++) {
+			const struct proto_map5_afford_action *act = &actor->actions[i];
+
+			if (act->target_count > PROTO_MAP5_AFFORD_TARGETS)
+				return -1;
+			if (actor->actor_id != observer &&
+			    (act->action_id == (uint16_t)PROTO_ACTION_DEPOSIT ||
+			     act->action_id == (uint16_t)PROTO_ACTION_KICK ||
+			     act->action_id == (uint16_t)PROTO_ACTION_DESTROY ||
+			     act->action_id == (uint16_t)PROTO_ACTION_CREATE ||
+			     act->action_id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN ||
+			     act->action_id == (uint16_t)PROTO_ACTION_PAUSE ||
+			     act->action_id == (uint16_t)PROTO_ACTION_UNPAUSE ||
+			     act->action_id == (uint16_t)PROTO_ACTION_TRACE_MODE ||
+			     act->action_id == (uint16_t)PROTO_ACTION_TRACE_TARGET))
+				continue;
+			keep[a][i] = 1;
+			keep_n[a]++;
+		}
+		if (keep_n[a] != 0)
+			actors++;
+	}
+	memset(&hdr, 0, sizeof hdr);
+	hdr.actor_count = actors;
+	if (write_full(fd, &hdr, sizeof hdr) != 0)
+		return -1;
+	for (a = 0; a < map->actor_count; a++) {
+		const struct proto_map5_afford_actor *actor = &map->actors[a];
+		struct proto_view_afford_actor ahead;
+		uint32_t i;
+
+		if (keep_n[a] == 0)
+			continue;
+		memset(&ahead, 0, sizeof ahead);
+		ahead.actor_id = actor->actor_id;
+		ahead.action_count = keep_n[a];
+		if (write_full(fd, &ahead, sizeof ahead) != 0)
+			return -1;
+		for (i = 0; i < actor->action_count; i++) {
+			const struct proto_map5_afford_action *act = &actor->actions[i];
+			struct proto_view_afford_action ahdr;
+			uint32_t t;
+
+			if (!keep[a][i])
+				continue;
+			memset(&ahdr, 0, sizeof ahdr);
+			ahdr.action_id = act->action_id;
+			ahdr.target_count = act->target_count;
+			if (write_full(fd, &ahdr, sizeof ahdr) != 0)
+				return -1;
+			for (t = 0; t < act->target_count; t++) {
+				if (write_full(fd, &act->targets[t], sizeof act->targets[t]) != 0)
+					return -1;
+			}
+		}
+	}
+	return 0;
+}
+
+/* This observer's pack. Count 0 is the 16-byte header and no items.
+ * Another account's pack is not written.
+ */
+static int send_cargo(int fd, const unsigned char *image, const struct proto_map_chunk *chunk,
+		      uint64_t observer)
+{
+	const struct proto_map5_tail *tail;
+	const struct proto_map5_pub *pubs;
+	const struct proto_map5_result *results;
+	const struct proto_map5_affords *map;
+	const struct proto_map5_cargos *cargos;
+	const struct proto_map5_cargo_pack *pack = NULL;
+	struct proto_view_cargo hdr;
+	uint32_t i;
+
+	if (chunk->magic != PROTO_MAP5_MAGIC)
+		return -1;
+	tail = map5_tail(image, chunk);
+	if (tail->pub_count > PROTO_MAP5_OBJECT_CAP || tail->result_count > PROTO_MAP5_RESULT_CAP)
+		return -1;
+	pubs = (const struct proto_map5_pub *)(tail + 1);
+	results = (const struct proto_map5_result *)(pubs + PROTO_MAP5_OBJECT_CAP);
+	map = (const struct proto_map5_affords *)(results + PROTO_MAP5_RESULT_CAP);
+	cargos = (const struct proto_map5_cargos *)(map + 1);
+	if (cargos->pack_count > PROTO_MAP5_CARGO_PACKS)
+		return -1;
+	for (i = 0; i < cargos->pack_count; i++) {
+		const struct proto_map5_cargo_pack *one = &cargos->packs[i];
+		uint32_t k;
+
+		if (one->count > PROTO_MAP5_CARGO_CAP)
+			return -1;
+		for (k = 0; k < one->count; k++) {
+			if (one->items[k].name_len > PROTO_MAP5_NAME_MAX)
+				return -1;
+		}
+		if (pack == NULL && one->account_id == observer)
+			pack = one;
+	}
+	memset(&hdr, 0, sizeof hdr);
+	hdr.account_id = observer;
+	hdr.cap = PROTO_MAP5_CARGO_CAP;
+	if (pack != NULL) {
+		hdr.count = pack->count;
+		hdr.cap = pack->cap;
+	}
+	if (write_full(fd, &hdr, sizeof hdr) != 0)
+		return -1;
+	if (pack == NULL)
+		return 0;
+	for (i = 0; i < pack->count; i++) {
+		const struct proto_map5_cargo_item *src = &pack->items[i];
+		struct proto_view_cargo_item item;
+		unsigned char pad[4];
+		uint16_t len;
+		size_t pad_n;
+
+		memset(&item, 0, sizeof item);
+		memset(pad, 0, sizeof pad);
+		len = src->name_len;
+		item.object_id = src->object_id;
+		item.designation_id = src->designation_id;
+		item.quantity = src->quantity;
+		item.name_len = len;
+		if (write_full(fd, &item, sizeof item) != 0)
+			return -1;
+		if (len != 0 && write_full(fd, src->name, len) != 0)
+			return -1;
+		pad_n = (4u - ((size_t)len % 4u)) % 4u;
+		if (pad_n != 0 && write_full(fd, pad, pad_n) != 0)
+			return -1;
+	}
+	return 0;
+}
+
+static int send_observation(int fd, uint64_t observer, uint64_t *sent_gen)
+{
+	struct proto_view_snapshot snap;
+	struct proto_view_actions actions;
+	struct proto_map_chunk chunk;
+	unsigned char *image = NULL;
+	const struct proto_map_cell *cells;
+	const struct proto_map_object *objects;
+	size_t need;
+	size_t tail;
+	uint64_t generation = 0;
+	int stable = 0;
+
+	memset(&snap, 0, sizeof snap);
+	memset(&actions, 0, sizeof actions);
+	if (sent_gen != NULL)
+		*sent_gen = 0;
+	if (game_map == NULL) {
+		if (send_view(fd, PROTO_VIEW_SNAPSHOT, &snap, (uint32_t)sizeof snap) != 0)
+			return -1;
+		return send_view(fd, PROTO_VIEW_ACTIONS, &actions, (uint32_t)sizeof actions);
+	}
+	image = malloc(game_map_n);
+	if (image == NULL)
+		return -1;
+	if (copy_front(image) == 0)
+		stable = 1;
+	if (!stable) {
+		free(image);
+		return -1;
+	}
+	memcpy(&chunk, image, sizeof chunk);
+	need = sizeof chunk;
+	need += (size_t)chunk.cell_count * sizeof(struct proto_map_cell);
+	need += (size_t)chunk.object_count * sizeof(struct proto_map_object);
+	tail = sizeof chunk + (size_t)chunk.cell_count * sizeof(struct proto_map_cell);
+	if (!map_image_ok(&chunk, game_map_n, tail, need)) {
+		free(image);
+		return -1;
+	}
+	generation = chunk.generation;
+	if (sent_gen != NULL)
+		*sent_gen = generation;
+	cells = (const struct proto_map_cell *)(image + sizeof chunk);
+	objects = (const struct proto_map_object *)((const unsigned char *)cells +
+						    (size_t)chunk.cell_count * sizeof *cells);
+	snap.generation = generation;
+	snap.cell_count = chunk.cell_count;
+	snap.object_count = chunk.object_count;
+	if ((chunk.flags & PROTO_MAP_PAUSED) != 0)
+		snap.flags |= (uint32_t)PROTO_VIEW_PAUSED;
+	if ((chunk.flags & PROTO_MAP_PAUSE_GM) != 0)
+		snap.flags |= (uint32_t)PROTO_VIEW_PAUSE_GM;
+	if (ruleset != NULL && ruleset->name != NULL &&
+	    strcmp(ruleset->name, "ruleset5") == 0)
+		snap.ruleset_id = 5u;
+	if (chunk.magic == PROTO_MAP5_MAGIC) {
+		const struct proto_map5_tail *mtail = map5_tail(image, &chunk);
+
+		if (mtail->pub_count <= PROTO_MAP5_OBJECT_CAP)
+			snap.sim_tick = mtail->sim_tick;
+	}
+	if (send_ruleset5_results(fd, image, &chunk, observer) != 0 ||
+	    send_view(fd, PROTO_VIEW_SNAPSHOT, &snap, (uint32_t)sizeof snap) != 0 ||
+	    (chunk.cell_count != 0 &&
+	     write_full(fd, cells, (size_t)chunk.cell_count * sizeof *cells) != 0) ||
+	    (chunk.object_count != 0 &&
+	     write_full(fd, objects, (size_t)chunk.object_count * sizeof *objects) != 0) ||
+	    (snap.ruleset_id == 5u && send_name_table(fd, image, &chunk) != 0) ||
+	    (snap.ruleset_id == 5u && send_affords(fd, image, &chunk, observer) != 0) ||
+	    (snap.ruleset_id == 5u && send_cargo(fd, image, &chunk, observer) != 0) ||
+	    send_actions(fd, (const struct proto_map_chunk *)image, observer) != 0) {
+		free(image);
+		return -1;
+	}
+	free(image);
+	return 0;
+}
+
+/* Frame nbytes is the actions record. The ids follow, then pad to
+ * 4 bytes. Two ids fill 4. Four ids fill 8.
+ */
+static int send_actions(int fd, const struct proto_map_chunk *image, uint64_t observer)
+{
+	struct proto_view_actions actions;
+	uint16_t ids[PROTO_VIEW_MAX_ACTIONS];
+	uint32_t count = PROTO_VIEW_MAX_ACTIONS;
+	size_t id_bytes;
+	size_t pad;
+
+	if (ruleset == NULL || ruleset->legal_actions == NULL ||
+	    ruleset->legal_actions(image, observer, ids, &count) != 0 ||
+	    count > PROTO_VIEW_MAX_ACTIONS)
+		return -1;
+	memset(&actions, 0, sizeof actions);
+	actions.count = count;
+	if (send_view(fd, PROTO_VIEW_ACTIONS, &actions, (uint32_t)sizeof actions) != 0)
+		return -1;
+	if (count == 0)
+		return 0;
+	id_bytes = (size_t)count * sizeof(uint16_t);
+	if (write_full(fd, ids, id_bytes) != 0)
+		return -1;
+	pad = (4u - (id_bytes % 4u)) % 4u;
+	if (pad != 0) {
+		unsigned char zeros[4] = {0};
+
+		if (write_full(fd, zeros, pad) != 0)
+			return -1;
+	}
+	return 0;
+}
+
+/* Admission uses the same published front as the actions frame.
+ * game_map is the base of the mapping. front_offset 0 is that
+ * front on one slot of the rotation. The other two slots are the
+ * previous generation or the back buffer.
+ */
+static int action_is_legal(uint64_t observer, uint16_t action_id)
+{
+	uint16_t ids[PROTO_VIEW_MAX_ACTIONS];
+	uint32_t count = PROTO_VIEW_MAX_ACTIONS;
+	uint32_t i;
+	unsigned char *image;
+	int found = 0;
+
+	if (game_map == NULL || ruleset == NULL || ruleset->legal_actions == NULL)
+		return 0;
+	image = malloc(game_map_n);
+	if (image == NULL)
+		return 0;
+	if (copy_front(image) != 0) {
+		free(image);
+		return 0;
+	}
+	if (ruleset->legal_actions((const struct proto_map_chunk *)image,
+				   observer, ids, &count) != 0 ||
+	    count > PROTO_VIEW_MAX_ACTIONS) {
+		free(image);
+		return 0;
+	}
+	for (i = 0; i < count; i++) {
+		if (ids[i] == action_id) {
+			found = 1;
+			break;
+		}
+	}
+	free(image);
+	return found;
+}
+
+static int send_reject(int fd, uint16_t reason, uint32_t action_id)
+{
+	struct proto_view_rejection body;
+
+	memset(&body, 0, sizeof body);
+	body.reason = reason;
+	body.action_id = action_id;
+	return send_view(fd, PROTO_VIEW_REJECT, &body, (uint32_t)sizeof body);
+}
+
+/* 0 queued. 1 the queue is full and dropped was incremented. -1 the
+ * lock could not be taken. The caller sends no success record.
+ * actor_id on the slot is the authenticated account. The client's
+ * value is not kept. Session mutex and work_mu are not held together.
+ */
+static int enqueue_command(uint32_t session_index, const struct proto_action *in,
+			   uint64_t actor_id, const struct proto_enter *enter,
+			   uint32_t *seq_out)
+{
+	struct proto_control_session *session;
+	struct proto_action_queue *queue;
+	struct proto_action slot;
+	uint32_t used;
+	uint32_t seq;
+
+	if (control_region == NULL || session_index >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return -1;
+	session = &control_region->session[session_index];
+	queue = &session->queue;
+	slot = *in;
+	slot.actor_id = actor_id;
+	slot.reserved1 = 0;
+	if (pthread_mutex_lock(&session->mu) != 0)
+		return -1;
+	used = queue->write_index - queue->read_index;
+	if (used >= PROTO_QUEUE_CAP) {
+		queue->dropped++;
+		pthread_mutex_unlock(&session->mu);
+		return 1;
+	}
+	seq = queue->write_index + 1u;
+	slot.seq = seq;
+	/* The annex is visible with the ENTER slot. A later command
+	 * passes NULL and leaves the previous annex alone.
+	 */
+	if (enter != NULL && slot.action_id == (uint16_t)PROTO_ACTION_ENTER)
+		session->enter = *enter;
+	queue->slot[queue->write_index % PROTO_QUEUE_CAP] = slot;
+	queue->write_index = seq;
+	queue->session_id = actor_id;
+	pthread_cond_signal(&session->data);
+	pthread_mutex_unlock(&session->mu);
+
+	while (pthread_mutex_lock(&control_region->work_mu) != 0)
+		continue;
+	control_region->work_pending++;
+	pthread_cond_signal(&control_region->work_cv);
+	pthread_mutex_unlock(&control_region->work_mu);
+	if (seq_out != NULL)
+		*seq_out = seq;
+	return 0;
+}
+
+/* text_len is 1..PROTO_SAY_MAX. Counted text bytes are printable
+ * ASCII. name_len is 1..PROTO_SAY_NAME_MAX. Counted name bytes are
+ * letters or digits. Bytes past each length are 0. account_id is
+ * ignored.
+ */
+static int say_name_byte(uint8_t c)
+{
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+	       (c >= '0' && c <= '9');
+}
+
+static int say_ok(const struct proto_view_say *said)
+{
+	uint16_t i;
+
+	if (said->text_len == 0 || said->text_len > PROTO_SAY_MAX ||
+	    said->name_len == 0 || said->name_len > PROTO_SAY_NAME_MAX)
+		return 0;
+	for (i = 0; i < said->text_len; i++) {
+		if (said->text[i] < 0x20u || said->text[i] > 0x7eu)
+			return 0;
+	}
+	for (; i < PROTO_SAY_MAX; i++) {
+		if (said->text[i] != 0)
+			return 0;
+	}
+	for (i = 0; i < said->name_len; i++) {
+		if (!say_name_byte(said->name[i]))
+			return 0;
+	}
+	for (; i < PROTO_SAY_NAME_MAX; i++) {
+		if (said->name[i] != 0)
+			return 0;
+	}
+	return 1;
+}
+
+/* One write wakes that connection. EAGAIN still leaves the line in
+ * the ring. The 100ms poll flushes it.
+ */
+static void poke_says(void)
+{
+	uint32_t i;
+
+	pthread_mutex_lock(&conn_mu);
+	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+		uint64_t one = 1;
+
+		if (!conns[i].on || conns[i].say_fd <= 0)
+			continue;
+		for (;;) {
+			ssize_t n = write(conns[i].say_fd, &one, sizeof one);
+
+			if (n < 0 && errno == EINTR)
+				continue;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&conn_mu);
+}
+
+static void publish_say(uint64_t account, const uint8_t *text, uint16_t text_len,
+			const uint8_t *name, uint16_t name_len)
+{
+	struct say_line *line;
+
+	pthread_mutex_lock(&say_mu);
+	say_seq++;
+	line = &say_ring[say_seq % SAY_RING];
+	line->seq = say_seq;
+	line->account_id = account;
+	line->text_len = text_len;
+	line->name_len = name_len;
+	memset(line->text, 0, sizeof line->text);
+	memset(line->name, 0, sizeof line->name);
+	if (text_len > 0 && text_len <= PROTO_SAY_MAX)
+		memcpy(line->text, text, text_len);
+	if (name != NULL && name_len > 0 && name_len <= PROTO_SAY_NAME_MAX)
+		memcpy(line->name, name, name_len);
+	pthread_mutex_unlock(&say_mu);
+	poke_says();
+}
+
+/* Send every line this connection has not sent. A gap larger than
+ * the ring jumps to the oldest line still stored. The socket stays
+ * up. say_mu is not held across the write.
+ */
+static int flush_says(int fd, uint64_t *sent)
+{
+	for (;;) {
+		struct proto_view_say body;
+		uint64_t next;
+		uint64_t newest;
+
+		pthread_mutex_lock(&say_mu);
+		newest = say_seq;
+		if (*sent >= newest) {
+			pthread_mutex_unlock(&say_mu);
+			return 0;
+		}
+		if (newest >= SAY_RING) {
+			uint64_t oldest = newest - SAY_RING + 1u;
+
+			if (*sent + 1u < oldest)
+				*sent = oldest - 1u;
+		}
+		next = *sent + 1u;
+		if (say_ring[next % SAY_RING].seq != next) {
+			*sent = next;
+			pthread_mutex_unlock(&say_mu);
+			continue;
+		}
+		memset(&body, 0, sizeof body);
+		body.account_id = say_ring[next % SAY_RING].account_id;
+		body.text_len = say_ring[next % SAY_RING].text_len;
+		body.name_len = say_ring[next % SAY_RING].name_len;
+		memcpy(body.text, say_ring[next % SAY_RING].text, PROTO_SAY_MAX);
+		memcpy(body.name, say_ring[next % SAY_RING].name, PROTO_SAY_NAME_MAX);
+		pthread_mutex_unlock(&say_mu);
+		if (send_view(fd, PROTO_VIEW_SAY, &body, (uint32_t)sizeof body) != 0)
+			return -1;
+		*sent = next;
+	}
+}
+
+static void drain_say_fd(int efd)
+{
+	for (;;) {
+		uint64_t n;
+		ssize_t got = read(efd, &n, sizeof n);
+
+		if (got < 0 && errno == EINTR)
+			continue;
+		return;
+	}
+}
+
+/* TAKE_CLOSED: the client closed. TAKE_QUEUED: one slot was taken.
+ * TAKE_REFUSED: NOT_ALLOWED was sent and the queue is unchanged.
+ * TAKE_HEARTBEAT: an empty activity frame. It is not queued.
+ * TAKE_SAY: one spoken line was stored. It is not queued.
+ * -1 ends the connection. A bad frame or a full queue does that
+ * after the rejection is written, when the write succeeds.
+ */
+static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_out)
+{
+	struct proto_frame frame;
+	struct proto_view_command cmd;
+	int queued;
+
+	memset(&frame, 0, sizeof frame);
+	memset(&cmd, 0, sizeof cmd);
+	{
+		int rd = read_full(fd, &frame, sizeof frame);
+
+		if (rd > 0)
+			return TAKE_CLOSED;
+		if (rd != 0)
+			return -1;
+	}
+	if (frame.magic != PROTO_VIEW_MAGIC ||
+	    frame.version != (uint16_t)PROTO_LAYOUT_VERSION ||
+	    frame.reserved != 0) {
+		send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0);
+		return -1;
+	}
+	if (frame.type == PROTO_VIEW_HEARTBEAT) {
+		if (frame.nbytes != 0) {
+			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0);
+			return -1;
+		}
+		return TAKE_HEARTBEAT;
+	}
+	if (frame.type == PROTO_VIEW_SAY) {
+		struct proto_view_say said;
+
+		memset(&said, 0, sizeof said);
+		if (frame.nbytes != sizeof said ||
+		    read_full(fd, &said, sizeof said) != 0 ||
+		    !say_ok(&said)) {
+			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0);
+			return -1;
+		}
+		publish_say(actor, said.text, said.text_len, said.name, said.name_len);
+		return TAKE_SAY;
+	}
+	if (frame.type != PROTO_VIEW_COMMAND ||
+	    frame.nbytes != sizeof cmd ||
+	    read_full(fd, &cmd, sizeof cmd) != 0 ||
+	    cmd.action.seq != 0) {
+		send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, cmd.action.action_id);
+		return -1;
+	}
+	cmd.action.reserved0 = 0;
+	cmd.action.reserved1 = 0;
+	if (!action_is_legal(actor, cmd.action.action_id)) {
+		if (send_reject(fd, PROTO_VIEW_REJECT_NOT_ALLOWED, cmd.action.action_id) != 0)
+			return -1;
+		return TAKE_REFUSED;
+	}
+	queued = enqueue_command(session, &cmd.action, actor, NULL, seq_out);
+	if (queued == 1) {
+		send_reject(fd, PROTO_VIEW_REJECT_QUEUE_FULL, cmd.action.action_id);
+		return -1;
+	}
+	if (queued != 0)
+		return -1;
+	return TAKE_QUEUED;
+}
+
+/* The slot has been applied when the simulation advances read_index.
+ * That advance happens after the cache write and the generation bump.
+ */
+static int wait_applied(uint32_t session_index, uint32_t seq)
+{
+	struct proto_control_session *session;
+	struct proto_action_queue *queue;
+
+	if (control_region == NULL || session_index >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return -1;
+	session = &control_region->session[session_index];
+	queue = &session->queue;
+	if (pthread_mutex_lock(&session->mu) != 0)
+		return -1;
+	while ((int32_t)(queue->read_index - seq) < 0) {
+		if (pthread_cond_wait(&session->space, &session->mu) != 0) {
+			pthread_mutex_unlock(&session->mu);
+			return -1;
+		}
+	}
+	pthread_mutex_unlock(&session->mu);
+	return 0;
+}
+
+static int post_action(uint32_t session, uint16_t action_id, uint64_t actor, uint16_t kind,
+		       const struct proto_enter *enter, uint32_t *seq)
+{
+	struct proto_action cmd;
+
+	memset(&cmd, 0, sizeof cmd);
+	cmd.action_id = action_id;
+	cmd.reserved0 = kind;
+	if (enqueue_command(session, &cmd, actor, enter, seq) != 0)
+		return -1;
+	return 0;
+}
+
+static int64_t mono_sec(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0;
+	return (int64_t)ts.tv_sec;
+}
+
+/* 0 or a positive slot. -2 the account already has a connection.
+ * -1 the table is full. The caller closes a rejected socket and
+ * does not delete that account's row.
+ */
+static int claim_slot(int fd, const struct job_result *result)
+{
+	uint32_t i;
+
+	pthread_mutex_lock(&conn_mu);
+	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+		if (conns[i].on && conns[i].user_id == result->account_id &&
+		    conns[i].agent == result->agent &&
+		    conns[i].family == result->family) {
+			pthread_mutex_unlock(&conn_mu);
+			return -2;
+		}
+	}
+	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+		if (conns[i].on)
+			continue;
+		conns[i].on = 1;
+		conns[i].fd = fd;
+		{
+			int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+
+			conns[i].say_fd = efd < 0 ? -1 : efd;
+		}
+		conns[i].down = 0;
+		conns[i].reason = COMM_DISC_CLIENT;
+		conns[i].agent = result->agent;
+		conns[i].family = result->family;
+		conns[i].kind = result->kind;
+		conns[i].user_id = result->account_id;
+		conns[i].activity = mono_sec();
+		conns[i].deadline = result->expires_unix;
+		conns[i].roster_n = 0;
+		memset(conns[i].roster, 0, sizeof conns[i].roster);
+		if (result->roster_n > 0 && result->roster_n <= COMM_ROSTER_CAP) {
+			conns[i].roster_n = result->roster_n;
+			memcpy(conns[i].roster, result->roster,
+			       (size_t)result->roster_n * sizeof result->roster[0]);
+		}
+		pthread_mutex_unlock(&conn_mu);
+		return (int)i;
+	}
+	pthread_mutex_unlock(&conn_mu);
+	return -1;
+}
+
+static void release_slot(int slot)
+{
+	if (slot < 0)
+		return;
+	pthread_mutex_lock(&conn_mu);
+	if ((uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP && conns[slot].on) {
+		int efd = conns[slot].say_fd;
+
+		conns[slot].on = 0;
+		conns[slot].fd = -1;
+		conns[slot].say_fd = -1;
+		if (efd > 0)
+			close(efd);
+		conns[slot].down = 0;
+		conns[slot].reason = COMM_DISC_CLIENT;
+		conns[slot].agent = 0;
+		conns[slot].family = 0;
+		conns[slot].kind = 0;
+		conns[slot].user_id = 0;
+		conns[slot].deadline = 0;
+		conns[slot].roster_n = 0;
+		memset(conns[slot].roster, 0, sizeof conns[slot].roster);
+	}
+	pthread_mutex_unlock(&conn_mu);
+}
+
+/* An error on the way out does not replace a reason the idle
+ * thread already recorded.
+ */
+static void note_disc(int slot, int reason)
+{
+	if (slot < 0)
+		return;
+	pthread_mutex_lock(&conn_mu);
+	if ((uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP && conns[slot].on) {
+		if (reason != COMM_DISC_ERROR ||
+		    (conns[slot].reason != COMM_DISC_IDLE &&
+		     conns[slot].reason != COMM_DISC_EXPIRY &&
+		     conns[slot].reason != COMM_DISC_KICK))
+			conns[slot].reason = reason;
+	}
+	pthread_mutex_unlock(&conn_mu);
+}
+
+static int slot_reason(int slot)
+{
+	int reason = COMM_DISC_CLIENT;
+
+	if (slot < 0)
+		return reason;
+	pthread_mutex_lock(&conn_mu);
+	if ((uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP && conns[slot].on)
+		reason = conns[slot].reason;
+	pthread_mutex_unlock(&conn_mu);
+	return reason;
+}
+
+/* move_deadline is a heartbeat. A command refreshes idle only.
+ */
+static void note_activity(int slot, int move_deadline)
+{
+	time_t now;
+
+	if (slot < 0)
+		return;
+	pthread_mutex_lock(&conn_mu);
+	if ((uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP && conns[slot].on) {
+		conns[slot].activity = mono_sec();
+		if (move_deadline) {
+			now = time(NULL);
+			if (now > 0)
+				conns[slot].deadline = (uint64_t)now + COMM_IDLE_SEC;
+		}
+	}
+	pthread_mutex_unlock(&conn_mu);
+}
+
+/* shutdown unblocks the connection thread's read. That thread
+ * closes the fd after it clears the slot. This thread does not.
+ */
+static void *idle_thread(void *unused)
+{
+	(void)unused;
+	for (;;) {
+		struct timespec pause;
+		uint32_t i;
+		time_t now;
+		int64_t mono;
+
+		pause.tv_sec = 1;
+		pause.tv_nsec = 0;
+		nanosleep(&pause, NULL);
+		mono = mono_sec();
+		now = time(NULL);
+		pthread_mutex_lock(&conn_mu);
+		for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+			int idle;
+			int expired;
+
+			if (!conns[i].on || conns[i].fd < 0 || conns[i].down)
+				continue;
+			idle = mono - conns[i].activity >= COMM_IDLE_SEC;
+			expired = conns[i].deadline > 0 && now > 0 &&
+				  (uint64_t)now >= conns[i].deadline;
+			if (!idle && !expired)
+				continue;
+			/* Silence wins when both clocks have elapsed.
+			 * A sender past the deadline is expiry.
+			 */
+			conns[i].reason = idle ? COMM_DISC_IDLE : COMM_DISC_EXPIRY;
+			shutdown(conns[i].fd, SHUT_RDWR);
+			conns[i].down = 1;
+		}
+		pthread_mutex_unlock(&conn_mu);
+	}
+	return NULL;
+}
+
+static uint64_t map_generation(void)
+{
+	int attempt;
+
+	if (game_map == NULL || control_region == NULL)
+		return 0;
+	for (attempt = 0; attempt < 1000; attempt++) {
+		uint32_t s1;
+		uint32_t s2;
+		uint64_t off;
+		const struct proto_map_chunk *chunk;
+		uint64_t gen;
+
+		s1 = __atomic_load_n(&control_region->map[0].sequence, __ATOMIC_RELAXED);
+		if (s1 & 1u)
+			continue;
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		off = __atomic_load_n(&control_region->map[0].front_offset, __ATOMIC_RELAXED);
+		if (off > game_file_n ||
+		    sizeof(struct proto_map_chunk) > game_file_n - (size_t)off)
+			continue;
+		chunk = (const struct proto_map_chunk *)((const unsigned char *)game_map +
+							 (size_t)off);
+		gen = __atomic_load_n(&chunk->generation, __ATOMIC_ACQUIRE);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		s2 = __atomic_load_n(&control_region->map[0].sequence, __ATOMIC_RELAXED);
+		if (s1 == s2)
+			return gen;
+	}
+	return 0;
+}
+
+static int watch_generation(int fd, uint64_t observer, uint64_t *sent_gen)
+{
+	uint64_t now;
+	uint64_t got = 0;
+
+	if (game_map == NULL || sent_gen == NULL)
+		return 0;
+	now = map_generation();
+	if (now == *sent_gen)
+		return 0;
+	if (send_observation(fd, observer, &got) != 0)
+		return -1;
+	*sent_gen = got;
+	return 0;
+}
+
+/* Kick and a player destroy name the account in the result.
+ * Shut that socket down. Its thread then posts LEAVE.
+ * PROTO_RESULT_RELEASED is not a socket close and does not delete
+ * a row. The view result is still sent to the matching observer.
+ */
+static void close_account(uint64_t user)
+{
+	uint32_t i;
+
+	if (user == 0)
+		return;
+	pthread_mutex_lock(&conn_mu);
+	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+		if (!conns[i].on || conns[i].user_id != user || conns[i].fd < 0 || conns[i].down)
+			continue;
+		conns[i].reason = COMM_DISC_KICK;
+		shutdown(conns[i].fd, SHUT_RDWR);
+		conns[i].down = 1;
+		break;
+	}
+	pthread_mutex_unlock(&conn_mu);
+}
+
+static int sender_is_master(int slot)
+{
+	int yes = 0;
+
+	pthread_mutex_lock(&conn_mu);
+	if (slot >= 0 && (uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP && conns[slot].on)
+		yes = conns[slot].kind == (uint16_t)PROTO_ACCOUNT_GAME_MASTER;
+	pthread_mutex_unlock(&conn_mu);
+	return yes;
+}
+
+static void close_removed(int slot, uint32_t seq, uint64_t actor)
+{
+	unsigned char *image;
+	const struct proto_map_chunk *chunk;
+	const struct proto_map5_tail *tail;
+	const struct proto_map5_pub *pubs;
+	const struct proto_map5_result *results;
+	uint32_t i;
+
+	if (!sender_is_master(slot) || game_map == NULL || game_map_n == 0)
+		return;
+	image = malloc(game_map_n);
+	if (image == NULL)
+		return;
+	if (copy_front(image) != 0) {
+		free(image);
+		return;
+	}
+	chunk = (const struct proto_map_chunk *)image;
+	if (!map_image_ok(chunk, game_map_n, 0, 0)) {
+		free(image);
+		return;
+	}
+	tail = map5_tail(image, chunk);
+	if (tail->result_count > PROTO_MAP5_RESULT_CAP || tail->pub_count > PROTO_MAP5_OBJECT_CAP) {
+		free(image);
+		return;
+	}
+	pubs = (const struct proto_map5_pub *)(tail + 1);
+	results = (const struct proto_map5_result *)(pubs + PROTO_MAP5_OBJECT_CAP);
+	for (i = 0; i < tail->result_count; i++) {
+		const struct proto_map5_result *row = &results[i];
+
+		if (row->seq != seq || row->actor_id != actor || row->target_id == 0)
+			continue;
+		if (row->result_code != (uint16_t)PROTO_RESULT_OK)
+			continue;
+		if (row->action_id != (uint16_t)PROTO_ACTION_KICK &&
+		    row->action_id != (uint16_t)PROTO_ACTION_DESTROY)
+			continue;
+		close_account(row->target_id);
+	}
+	free(image);
+}
+
+/* host:port, or "unknown" when the peer cannot be named. */
+static void peer_text(int fd, char *buf, size_t n)
+{
+	struct sockaddr_in addr;
+	socklen_t len = sizeof addr;
+	char host[INET_ADDRSTRLEN];
+
+	snprintf(buf, n, "unknown");
+	memset(&addr, 0, sizeof addr);
+	if (getpeername(fd, (struct sockaddr *)&addr, &len) != 0)
+		return;
+	if (addr.sin_family != AF_INET)
+		return;
+	if (inet_ntop(AF_INET, &addr.sin_addr, host, sizeof host) == NULL)
+		return;
+	snprintf(buf, n, "%s:%u", host, (unsigned)ntohs(addr.sin_port));
+}
+
+static const char *read_fail(int rd)
+{
+	if (rd < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT))
+		return "timeout";
+	return "short read";
+}
+
+/* One line for a connection this process will not keep. account 0
+ * means the key had not matched, and the id is left off the line.
+ */
+static void note_refused(int fd, const char *why, uint64_t account)
+{
+	char peer[64];
+
+	peer_text(fd, peer, sizeof peer);
+	if (account != 0)
+		note("refused %s: %s account %llu\n",
+			peer, why, (unsigned long long)account);
+	else
+		note("refused %s: %s\n", peer, why);
+}
+
+static void deny_frame(int fd, const char *why)
+{
+	note_refused(fd, why, 0);
+	submit_job(JOB_DENIAL, NULL, 0, 0, NULL);
+}
+
+static void handle_client(int fd)
+{
+	struct proto_frame frame;
+	struct proto_login_key body;
+	struct job_result result;
+	struct timeval tv;
+	char hash[65];
+	uint8_t sink;
+	int rd;
+	int slot = -1;
+	int entered = 0;
+	int say_fd = -1;
+	uint64_t say_sent = 0;
+	uint64_t sent_gen = 0;
+	uint32_t seq = 0;
+
+	tv.tv_sec = 5;
+	tv.tv_usec = 0;
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+	memset(&frame, 0, sizeof frame);
+	memset(&body, 0, sizeof body);
+	rd = read_full(fd, &frame, sizeof frame);
+	if (rd != 0) {
+		deny_frame(fd, read_fail(rd));
+		return;
+	}
+	if (frame.magic != PROTO_LOGIN_MAGIC) {
+		deny_frame(fd, "bad magic");
+		return;
+	}
+	if (frame.version != (uint16_t)PROTO_LAYOUT_VERSION) {
+		deny_frame(fd, "bad version");
+		return;
+	}
+	if (frame.type != PROTO_LOGIN_KEY && frame.type != PROTO_LOGIN_AGENT &&
+	    frame.type != PROTO_LOGIN_AGENT_FAMILY) {
+		deny_frame(fd, "bad type");
+		return;
+	}
+	if (frame.nbytes != sizeof body) {
+		deny_frame(fd, "bad size");
+		return;
+	}
+	if (frame.reserved != 0) {
+		deny_frame(fd, "bad reserved");
+		return;
+	}
+	rd = read_full(fd, &body, sizeof body);
+	if (rd != 0) {
+		deny_frame(fd, read_fail(rd));
+		return;
+	}
+	hash_key(body.key, hash);
+	memset(body.key, 0, sizeof body.key);
+	submit_job(JOB_AUTH, hash, 0, (int)frame.type, &result);
+	memset(hash, 0, sizeof hash);
+	if (!result.accept) {
+		note_refused(fd,
+			result.reason != NULL ? result.reason : "unknown key",
+			result.account_id);
+		return;
+	}
+	tv.tv_sec = 0;
+	tv.tv_usec = 0;
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+	slot = claim_slot(fd, &result);
+	if (slot < 0) {
+		note_refused(fd, slot == -2 ? "already connected" : "server full",
+			result.account_id);
+		submit_job(JOB_DISC_KEEP, NULL, result.account_id,
+			   slot == -2 ? COMM_DISC_SECOND_LOGIN : COMM_DISC_CLIENT, NULL);
+		return;
+	}
+	if (game_map != NULL) {
+		struct proto_enter annex;
+
+		memset(&annex, 0, sizeof annex);
+		if (result.spawn_len > 0 && result.spawn_len <= 64) {
+			annex.spawn_len = result.spawn_len;
+			memcpy(annex.spawn, result.spawn, result.spawn_len);
+		}
+		annex.identity_kind = result.identity_kind;
+		annex.family_id = result.family ? result.family_table_id : 0;
+		annex.actor_id = result.account_id;
+		if (post_action((uint32_t)slot, (uint16_t)PROTO_ACTION_ENTER,
+				result.account_id, result.kind, &annex, &seq) != 0) {
+			note_disc(slot, COMM_DISC_ERROR);
+			goto out;
+		}
+		entered = 1;
+		if (wait_applied((uint32_t)slot, seq) != 0 ||
+		    send_hello(fd, &result) != 0 ||
+		    send_observation(fd, result.account_id, &sent_gen) != 0) {
+			note_disc(slot, COMM_DISC_ERROR);
+			goto out;
+		}
+		pthread_mutex_lock(&conn_mu);
+		say_fd = conns[slot].say_fd;
+		pthread_mutex_unlock(&conn_mu);
+		pthread_mutex_lock(&say_mu);
+		say_sent = say_seq;
+		pthread_mutex_unlock(&say_mu);
+		for (;;) {
+			struct pollfd pfd[2];
+			int nfds = 1;
+			int pr;
+			int taken;
+
+			if (flush_says(fd, &say_sent) != 0) {
+				note_disc(slot, COMM_DISC_ERROR);
+				break;
+			}
+			pfd[0].fd = fd;
+			pfd[0].events = POLLIN;
+			pfd[0].revents = 0;
+			if (say_fd > 0) {
+				pfd[1].fd = say_fd;
+				pfd[1].events = POLLIN;
+				pfd[1].revents = 0;
+				nfds = 2;
+			}
+			pr = poll(pfd, (nfds_t)nfds, COMM_WATCH_MS);
+			if (pr < 0) {
+				if (errno == EINTR)
+					continue;
+				note_disc(slot, COMM_DISC_ERROR);
+				break;
+			}
+			if (watch_generation(fd, result.account_id, &sent_gen) != 0) {
+				note_disc(slot, COMM_DISC_ERROR);
+				break;
+			}
+			if (nfds == 2 && (pfd[1].revents & (POLLIN | POLLERR | POLLHUP))) {
+				drain_say_fd(say_fd);
+				if (flush_says(fd, &say_sent) != 0) {
+					note_disc(slot, COMM_DISC_ERROR);
+					break;
+				}
+			}
+			if (pr == 0)
+				continue;
+			if (pfd[0].revents & (POLLERR | POLLNVAL)) {
+				note_disc(slot, COMM_DISC_ERROR);
+				break;
+			}
+			if ((pfd[0].revents & (POLLIN | POLLHUP)) == 0)
+				continue;
+			taken = take_command(fd, (uint32_t)slot, result.account_id, &seq);
+			if (taken == TAKE_CLOSED)
+				break;
+			if (taken == TAKE_HEARTBEAT) {
+				int durable = result.agent || result.family;
+
+				note_activity(slot, durable ? 0 : 1);
+				if (!durable)
+					submit_job(JOB_TOUCH, NULL, result.account_id, 0, NULL);
+				continue;
+			}
+			if (taken == TAKE_SAY) {
+				note_activity(slot, 0);
+				continue;
+			}
+			if (taken < 0) {
+				note_disc(slot, COMM_DISC_ERROR);
+				break;
+			}
+			note_activity(slot, 0);
+			if (taken == TAKE_REFUSED)
+				continue;
+			if (wait_applied((uint32_t)slot, seq) != 0 ||
+			    send_observation(fd, result.account_id, &sent_gen) != 0) {
+				note_disc(slot, COMM_DISC_ERROR);
+				break;
+			}
+			close_removed(slot, seq, result.account_id);
+		}
+	} else {
+		if (send_hello(fd, &result) != 0 || send_observation(fd, 0, NULL) != 0) {
+			note_disc(slot, COMM_DISC_ERROR);
+			goto out;
+		}
+		while ((rd = read_full(fd, &sink, 1)) == 0)
+			continue;
+		if (rd < 0)
+			note_disc(slot, COMM_DISC_ERROR);
+	}
+out:
+	if (entered) {
+		if (post_action((uint32_t)slot, (uint16_t)PROTO_ACTION_LEAVE,
+				result.account_id, 0, NULL, &seq) != 0 ||
+		    wait_applied((uint32_t)slot, seq) != 0)
+			note("player object was not removed\n");
+	}
+	{
+		int reason = slot_reason(slot);
+
+		release_slot(slot);
+		submit_job(JOB_DISC, NULL, result.account_id, reason, NULL);
+	}
+}
+
+static void *client_thread(void *arg)
+{
+	int fd = (int)(intptr_t)arg;
+
+	handle_client(fd);
+	close(fd);
+	pthread_mutex_lock(&conn_mu);
+	threads_out--;
+	pthread_mutex_unlock(&conn_mu);
+	return NULL;
+}
+
+static int ruleset_ok(const struct sim_ruleset *candidate, const char *name)
+{
+	if (candidate == NULL || candidate->name == NULL || name == NULL)
+		return 0;
+	if (candidate->version != SIM_RULESET_VERSION)
+		return 0;
+	if (strcmp(candidate->name, name) != 0)
+		return 0;
+	if (candidate->legal_actions == NULL)
+		return 0;
+	return 1;
+}
+
+static const struct sim_ruleset *match_ruleset(const char *name)
+{
+	const struct sim_ruleset *candidate = sim_ruleset5_export();
+
+	if (ruleset_ok(candidate, name))
+		return candidate;
+	return NULL;
+}
+
+/* 0 when ruleset_name is readable. A missing key, a missing file,
+ * a second line, an empty value, or a value that does not fit is
+ * refused. simulation_trace, flush, pause, and root_store_location
+ * are left unread. The parent sets this process's working
+ * directory to the game comm directory. The name is checked
+ * against the exports by the caller.
+ */
+static int read_ruleset_name(const char *path, char *chosen, size_t chosen_cap)
+{
+	FILE *fp;
+	char line[1024];
+	int name_found = 0;
+
+	if (chosen_cap < 2)
+		return -1;
+	chosen[0] = '\0';
+	fp = fopen(path, "r");
+	if (fp == NULL) {
+		if (errno == ENOENT)
+			note("bad ruleset_name in %s\n", path);
+		else
+			note("cannot read %s: %s\n", path, strerror(errno));
+		return -1;
+	}
+	while (fgets(line, sizeof line, fp) != NULL) {
+		char *p = line;
+		char *eq;
+		char *value;
+		size_t n;
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (*p == '\0' || *p == '#' || *p == '\n')
+			continue;
+		eq = strchr(p, '=');
+		if (eq == NULL)
+			continue;
+		*eq = '\0';
+		if (strcmp(p, "ruleset_name") != 0)
+			continue;
+		if (name_found) {
+			note("bad ruleset_name in %s\n", path);
+			fclose(fp);
+			return -1;
+		}
+		value = eq + 1;
+		value[strcspn(value, "\r\n")] = '\0';
+		n = strlen(value);
+		if (n == 0 || n >= chosen_cap) {
+			note("bad ruleset_name in %s\n", path);
+			fclose(fp);
+			return -1;
+		}
+		memcpy(chosen, value, n + 1);
+		name_found = 1;
+	}
+	if (ferror(fp)) {
+		note("cannot read %s: %s\n", path, strerror(errno));
+		fclose(fp);
+		return -1;
+	}
+	fclose(fp);
+	if (!name_found) {
+		note("bad ruleset_name in %s\n", path);
+		return -1;
+	}
+	return 0;
+}
+
+int main(int argc, char **argv)
+{
+	sigset_t block;
+	pthread_t sig_thr;
+	pthread_t log_thr;
+	pthread_t idle_thr;
+	struct proto_control_region *region;
+	int supervisor = -1;
+	int control = -1;
+	int mapfd = -1;
+	int listen_fd = -1;
+	const char *port = NULL;
+	const char *catalog_text = NULL;
+	const char *config_path = NULL;
+	char chosen[64];
+	int i;
+
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	setvbuf(stderr, NULL, _IOLBF, 0);
+	sigemptyset(&block);
+	sigaddset(&block, SIGHUP);
+	sigaddset(&block, SIGTERM);
+	sigaddset(&block, SIGINT);
+	sigaddset(&block, SIGCHLD);
+	if (pthread_sigmask(SIG_BLOCK, &block, NULL) != 0) {
+		note("cannot block signals\n");
+		return 1;
+	}
+	if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0) {
+		note("PDEATHSIG: %s\n", strerror(errno));
+		return 1;
+	}
+	if (getppid() == 1) {
+		note("parent is gone\n");
+		return 1;
+	}
+	signal(SIGPIPE, SIG_IGN);
+
+	for (i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--supervisor-fd") == 0 && i + 1 < argc) {
+			supervisor = need_fd(argv[++i]);
+		} else if (strcmp(argv[i], "--control-fd") == 0 && i + 1 < argc) {
+			control = need_fd(argv[++i]);
+		} else if (strcmp(argv[i], "--map-fd") == 0 && i + 1 < argc) {
+			mapfd = need_fd(argv[++i]);
+		} else if (strcmp(argv[i], "--listen-fd") == 0 && i + 1 < argc) {
+			listen_fd = need_fd(argv[++i]);
+		} else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+			port = argv[++i];
+		} else if (strcmp(argv[i], "--database") == 0 && i + 1 < argc) {
+			game_database = argv[++i];
+		} else if (strcmp(argv[i], "--catalog-id") == 0 && i + 1 < argc) {
+			catalog_text = argv[++i];
+		} else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+			config_path = argv[++i];
+		} else {
+			usage();
+			return 2;
+		}
+	}
+	if (supervisor < 0 || control < 0 || listen_fd < 0 || port == NULL ||
+	    port[0] == '\0' || game_database == NULL || !ident_ok(game_database) ||
+	    catalog_text == NULL || parse_catalog(catalog_text, &catalog_id) != 0 ||
+	    config_path == NULL || config_path[0] == '\0') {
+		usage();
+		return 2;
+	}
+	note_build();
+	if (read_ruleset_name(config_path, chosen, sizeof chosen) != 0)
+		return 1;
+	ruleset = match_ruleset(chosen);
+	if (ruleset == NULL) {
+		note("bad ruleset_name in %s\n", config_path);
+		return 1;
+	}
+	if (mysql_library_init(0, NULL, NULL) != 0) {
+		note("mysql init failed\n");
+		return 1;
+	}
+	if (pthread_create(&sig_thr, NULL, signal_thread, NULL) != 0) {
+		note("signal thread failed\n");
+		return 1;
+	}
+	if (pthread_create(&log_thr, NULL, logging_thread, NULL) != 0) {
+		note("logging thread failed\n");
+		return 1;
+	}
+	if (pthread_create(&idle_thr, NULL, idle_thread, NULL) != 0) {
+		note("idle thread failed\n");
+		return 1;
+	}
+	region = map_region(control);
+	if (region == NULL || wait_ready(region) != 0) {
+		note("control region: %s\n",
+			region == NULL ? strerror(errno) : "bad region");
+		return 1;
+	}
+	if (region->map_count > 1 ||
+	    (region->map_count == 0 && mapfd >= 0) ||
+	    (region->map_count == 1 && mapfd < 0)) {
+		note("map: bad region\n");
+		return 1;
+	}
+	if (region->map_count == 1 && map_published(mapfd, region->map[0].nbytes) != 0) {
+		note("map: %s\n", strerror(errno));
+		return 1;
+	}
+	control_region = region;
+
+	pthread_attr_t attr;
+
+	if (pthread_attr_init(&attr) != 0 ||
+	    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) != 0) {
+		note("thread attributes failed\n");
+		return 1;
+	}
+	{
+		struct timespec pause;
+		int waited;
+
+		pause.tv_sec = 0;
+		pause.tv_nsec = 100000000L;
+		for (waited = 0; waited < 80 && !atomic_load(&active_ready); waited++)
+			nanosleep(&pause, NULL);
+		if (!atomic_load(&active_ready)) {
+			note("active_player was not cleared\n");
+			return 1;
+		}
+	}
+	for (;;) {
+		int client = accept(listen_fd, NULL, NULL);
+		pthread_t thr;
+
+		if (client < 0) {
+			if (errno == EINTR || errno == ECONNABORTED)
+				continue;
+			note("accept: %s\n", strerror(errno));
+			return 1;
+		}
+		fcntl(client, F_SETFD, FD_CLOEXEC);
+		pthread_mutex_lock(&conn_mu);
+		if (threads_out >= (int)PROTO_CONTROL_REGION_SESSION_CAP) {
+			pthread_mutex_unlock(&conn_mu);
+			note_refused(client, "server full", 0);
+			close(client);
+			continue;
+		}
+		threads_out++;
+		pthread_mutex_unlock(&conn_mu);
+		if (pthread_create(&thr, &attr, client_thread, (void *)(intptr_t)client) != 0) {
+			note("connection thread failed\n");
+			pthread_mutex_lock(&conn_mu);
+			threads_out--;
+			pthread_mutex_unlock(&conn_mu);
+			close(client);
+		}
+	}
+}

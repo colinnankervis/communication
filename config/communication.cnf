@@ -1,0 +1,9 @@
+# Installed as /etc/gamed/communication.cnf, mode 0400, owner sim.
+# The communication logging thread reads this.
+# The account is gamed_comm. Replace the password.
+
+[client]
+host=localhost
+socket=/run/mysqld/mysqld.sock
+user=gamed_comm
+password=replace-me
