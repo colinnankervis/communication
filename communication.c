@@ -253,6 +253,29 @@ static int wait_ready(struct proto_control_region *region)
 	return 0;
 }
 
+/* Catalog config_name, taken from the --config file stem. Empty
+ * until that path is accepted. */
+static char log_game[64];
+
+static void set_log_game(const char *path)
+{
+	const char *base;
+	const char *dot;
+	size_t n;
+
+	base = strrchr(path, '/');
+	base = base ? base + 1 : path;
+	dot = strrchr(base, '.');
+	if (dot != NULL && strcmp(dot, ".conf") == 0)
+		n = (size_t)(dot - base);
+	else
+		n = strlen(base);
+	if (n == 0 || n >= sizeof log_game)
+		return;
+	memcpy(log_game, base, n);
+	log_game[n] = '\0';
+}
+
 /* Local time, the program name, then the message. flockfile keeps
  * one line whole when several threads write.
  */
@@ -267,7 +290,10 @@ static void emit_line(FILE *fp, const char *fmt, va_list ap)
 	    strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &tm) == 0)
 		snprintf(stamp, sizeof stamp, "0000-00-00 00:00:00");
 	flockfile(fp);
-	fprintf(fp, "%s communication: ", stamp);
+	fprintf(fp, "%s communication", stamp);
+	if (log_game[0] != '\0')
+		fprintf(fp, " %s", log_game);
+	fprintf(fp, ": ");
 	vfprintf(fp, fmt, ap);
 	funlockfile(fp);
 }
@@ -3159,6 +3185,7 @@ int main(int argc, char **argv)
 		usage();
 		return 2;
 	}
+	set_log_game(config_path);
 	note_build();
 	if (read_ruleset_name(config_path, chosen, sizeof chosen) != 0)
 		return 1;
