@@ -1799,6 +1799,24 @@ static int send_ruleset5_results(int fd, const unsigned char *image,
 		body.token_len = results[i].token_len;
 		body.world_version = results[i].world_version;
 		body.agent_version = results[i].agent_version;
+		if (results[i].reserved1 == 1u) {
+			struct proto_action echo;
+			struct proto_view_rejection rej;
+			uint16_t n = results[i].token_len;
+
+			memset(&echo, 0, sizeof echo);
+			echo.action_id = results[i].action_id;
+			echo.token_len = results[i].token_len;
+			if (n > PROTO_RESUME_TOKEN_MAX)
+				n = (uint16_t)PROTO_RESUME_TOKEN_MAX;
+			if (n != 0)
+				memcpy(echo.resume_token, results[i].resume_token, n);
+			proto_view_reject_echo(&rej, results[i].result_code, results[i].action_id,
+					       &echo);
+			if (send_view(fd, PROTO_VIEW_REJECT, &rej, (uint32_t)sizeof rej) != 0)
+				return -1;
+			continue;
+		}
 		if (results[i].token_len > 0) {
 			uint16_t n = results[i].token_len;
 
@@ -2255,7 +2273,7 @@ static int send_reject(int fd, uint16_t reason, uint32_t action_id,
  */
 static int enqueue_command(uint32_t session_index, const struct proto_action *in,
 			   uint64_t actor_id, const struct proto_enter *enter,
-			   uint32_t *seq_out)
+			   const uint8_t *cap, uint32_t cap_n, uint32_t *seq_out)
 {
 	struct proto_control_session *session;
 	struct proto_action_queue *queue;
@@ -2278,13 +2296,25 @@ static int enqueue_command(uint32_t session_index, const struct proto_action *in
 		pthread_mutex_unlock(&session->mu);
 		return 1;
 	}
+	if (slot.action_id == (uint16_t)PROTO_ACTION_CAPABILITY &&
+	    !proto_capability_bytes_ok(cap, cap_n)) {
+		pthread_mutex_unlock(&session->mu);
+		return -1;
+	}
 	seq = queue->write_index + 1u;
 	slot.seq = seq;
 	/* The annex is visible with the ENTER slot. A later command
 	 * passes NULL and leaves the previous annex alone.
+	 * A capability marker writes its annex before write_index.
+	 * A binary command does not touch that annex.
 	 */
 	if (enter != NULL && slot.action_id == (uint16_t)PROTO_ACTION_ENTER)
 		session->enter = *enter;
+	if (slot.action_id == (uint16_t)PROTO_ACTION_CAPABILITY) {
+		memset(&session->capability, 0, sizeof session->capability);
+		session->capability.nbytes = cap_n;
+		memcpy(session->capability.bytes, cap, cap_n);
+	}
 	queue->slot[queue->write_index % PROTO_QUEUE_CAP] = slot;
 	queue->write_index = seq;
 	queue->session_id = actor_id;
@@ -2489,6 +2519,34 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 		publish_say(actor, said.text, said.text_len, said.name, said.name_len);
 		return TAKE_SAY;
 	}
+	if (frame.type == PROTO_VIEW_CAPABILITY) {
+		uint8_t text[PROTO_CAPABILITY_MAX];
+		struct proto_action marker;
+
+		if (frame.nbytes == 0 || frame.nbytes > PROTO_CAPABILITY_MAX) {
+			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
+			return -1;
+		}
+		if (read_full(fd, text, frame.nbytes) != 0) {
+			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
+			return -1;
+		}
+		if (!proto_capability_bytes_ok(text, frame.nbytes)) {
+			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
+			return -1;
+		}
+		memset(&marker, 0, sizeof marker);
+		marker.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
+		queued = enqueue_command(session, &marker, actor, NULL, text, frame.nbytes,
+					 seq_out);
+		if (queued == 1) {
+			send_reject(fd, PROTO_VIEW_REJECT_QUEUE_FULL, marker.action_id, &marker);
+			return -1;
+		}
+		if (queued != 0)
+			return -1;
+		return TAKE_QUEUED;
+	}
 	if (frame.type != PROTO_VIEW_COMMAND ||
 	    frame.nbytes != sizeof cmd ||
 	    read_full(fd, &cmd, sizeof cmd) != 0 ||
@@ -2509,7 +2567,7 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 			return -1;
 		return TAKE_REFUSED;
 	}
-	queued = enqueue_command(session, &cmd.action, actor, NULL, seq_out);
+	queued = enqueue_command(session, &cmd.action, actor, NULL, NULL, 0, seq_out);
 	if (queued == 1) {
 		send_reject(fd, PROTO_VIEW_REJECT_QUEUE_FULL, cmd.action.action_id, &cmd.action);
 		return -1;
@@ -2557,7 +2615,7 @@ static int post_action(uint32_t session, uint16_t action_id, uint64_t actor, uin
 		annex.reserved0 = kind;
 		use = &annex;
 	}
-	if (enqueue_command(session, &cmd, actor, use, seq) != 0)
+	if (enqueue_command(session, &cmd, actor, use, NULL, 0, seq) != 0)
 		return -1;
 	return 0;
 }
