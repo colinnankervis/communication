@@ -89,7 +89,7 @@
 _Static_assert(sizeof(struct proto_frame) == 16, "proto_frame");
 _Static_assert(sizeof(struct proto_login_key) == 32, "login key");
 _Static_assert(sizeof(struct proto_view_hello) == 104, "view hello");
-_Static_assert(sizeof(struct proto_view_snapshot) == 40, "view snapshot");
+_Static_assert(sizeof(struct proto_view_snapshot) == 56, "view snapshot");
 _Static_assert(sizeof(struct proto_view_actions) == 8, "view actions");
 _Static_assert(sizeof(struct proto_view_command) == sizeof(struct proto_action),
 	       "view command");
@@ -1782,6 +1782,8 @@ static int send_ruleset5_results(int fd, const unsigned char *image,
 		body.result_code = results[i].result_code;
 		body.detail = results[i].detail;
 		body.token_len = results[i].token_len;
+		body.world_version = results[i].world_version;
+		body.agent_version = results[i].agent_version;
 		if (results[i].token_len > 0) {
 			uint16_t n = results[i].token_len;
 
@@ -2070,9 +2072,20 @@ static int send_observation(int fd, uint64_t observer, uint64_t *sent_gen)
 		snap.ruleset_id = 5u;
 	if (chunk.magic == PROTO_MAP5_MAGIC) {
 		const struct proto_map5_tail *mtail = map5_tail(image, &chunk);
+		const struct proto_map5_pub *mpubs;
+		uint32_t i;
 
-		if (mtail->pub_count <= PROTO_MAP5_OBJECT_CAP)
+		if (mtail->pub_count <= PROTO_MAP5_OBJECT_CAP) {
 			snap.sim_tick = mtail->sim_tick;
+			snap.world_version = mtail->world_version;
+			mpubs = (const struct proto_map5_pub *)(mtail + 1);
+			for (i = 0; i < mtail->pub_count; i++) {
+				if (mpubs[i].account_id == observer) {
+					snap.agent_version = mpubs[i].agent_version;
+					break;
+				}
+			}
+		}
 	}
 	if (send_ruleset5_results(fd, image, &chunk, observer) != 0 ||
 	    send_view(fd, PROTO_VIEW_SNAPSHOT, &snap, (uint32_t)sizeof snap) != 0 ||
