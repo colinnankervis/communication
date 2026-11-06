@@ -61,6 +61,27 @@ int main(void)
 	proto_view_reject_echo(&rej, (uint16_t)PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
 	expect(rej.token_len == 0 && rej.resume_token[0] == 0, "null command");
 
+	{
+		const char sample[] =
+			"(:capability-request :schema-version 1 :sim-tick 4 :seq 3 "
+			":agent-id 2147483649 :world-version 0 :agent-version 1 :expiry 12 "
+			":affordance-id move-to :arguments (:target 200) :preconditions () "
+			":constraints () :resume-token \"haul/gather-and-deliver:1:request-travel\" "
+			":sketch-id \"haul/gather-and-deliver\" :cursor \"request-travel\")\n";
+		uint8_t big[1025];
+		uint8_t bad[1];
+
+		expect(!proto_capability_bytes_ok(NULL, 1), "null bytes");
+		expect(!proto_capability_bytes_ok((const uint8_t *)sample, 0), "zero length");
+		memset(big, 'a', sizeof big);
+		expect(!proto_capability_bytes_ok(big, 1025), "length 1025");
+		bad[0] = 0x01;
+		expect(!proto_capability_bytes_ok(bad, 1), "byte 0x01");
+		expect(proto_capability_bytes_ok((const uint8_t *)sample,
+						 (uint32_t)(sizeof sample - 1u)),
+		       "sample packet");
+	}
+
 	if (fails != 0) {
 		fprintf(stderr, "%d checks failed\n", fails);
 		return 1;
