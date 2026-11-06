@@ -90,6 +90,7 @@ _Static_assert(sizeof(struct proto_frame) == 16, "proto_frame");
 _Static_assert(sizeof(struct proto_login_key) == 32, "login key");
 _Static_assert(sizeof(struct proto_view_hello) == 104, "view hello");
 _Static_assert(sizeof(struct proto_view_snapshot) == 56, "view snapshot");
+_Static_assert(sizeof(struct proto_view_delta) == 56, "view delta");
 _Static_assert(sizeof(struct proto_view_actions) == 8, "view actions");
 _Static_assert(sizeof(struct proto_view_command) == sizeof(struct proto_action),
 	       "view command");
@@ -1740,6 +1741,20 @@ static const struct proto_map5_tail *map5_tail(const unsigned char *image,
 	return (const struct proto_map5_tail *)(image + off);
 }
 
+static const struct proto_map5_publish *map5_publish(const unsigned char *image,
+						    const struct proto_map_chunk *chunk)
+{
+	const struct proto_map5_tail *tail = map5_tail(image, chunk);
+	const struct proto_map5_pub *pubs = (const struct proto_map5_pub *)(tail + 1);
+	const struct proto_map5_result *results =
+		(const struct proto_map5_result *)(pubs + PROTO_MAP5_OBJECT_CAP);
+	const struct proto_map5_affords *affords =
+		(const struct proto_map5_affords *)(results + PROTO_MAP5_RESULT_CAP);
+	const struct proto_map5_cargos *cargos = (const struct proto_map5_cargos *)(affords + 1);
+
+	return (const struct proto_map5_publish *)(cargos + 1);
+}
+
 static int map_image_ok(const struct proto_map_chunk *chunk, size_t image_n,
 			size_t tail, size_t need)
 {
@@ -2014,7 +2029,7 @@ static int send_cargo(int fd, const unsigned char *image, const struct proto_map
 	return 0;
 }
 
-static int send_observation(int fd, uint64_t observer, uint64_t *sent_gen)
+static int send_observation(int fd, uint64_t observer, uint64_t *sent_gen, int *have_base)
 {
 	struct proto_view_snapshot snap;
 	struct proto_view_actions actions;
@@ -2087,6 +2102,52 @@ static int send_observation(int fd, uint64_t observer, uint64_t *sent_gen)
 			}
 		}
 	}
+	/* have_base NULL keeps every observation a full snapshot.
+	 * A pointer sends a delta, once a base is held, when the
+	 * publish block says so. The op bytes are not interpreted.
+	 */
+	if (have_base != NULL && *have_base != 0 && chunk.magic == PROTO_MAP5_MAGIC) {
+		const struct proto_map5_publish *block = map5_publish(image, &chunk);
+
+		if (block->kind == (uint32_t)PROTO_PUBLISH_DELTA) {
+			struct proto_view_delta delta;
+			struct proto_frame frame;
+
+			if (block->reserved != 0 || block->op_bytes > PROTO_DELTA_MAX) {
+				free(image);
+				return -1;
+			}
+			memset(&delta, 0, sizeof delta);
+			memset(&frame, 0, sizeof frame);
+			delta.generation = generation;
+			delta.flags = snap.flags;
+			delta.op_count = block->op_count;
+			delta.ruleset_id = snap.ruleset_id;
+			delta.sim_tick = snap.sim_tick;
+			delta.base_world_version = block->base_world_version;
+			delta.world_version = block->world_version;
+			delta.agent_version = snap.agent_version;
+			frame.magic = PROTO_VIEW_MAGIC;
+			frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+			frame.type = (uint16_t)PROTO_VIEW_DELTA;
+			frame.nbytes = (uint32_t)sizeof delta + block->op_bytes;
+			if (send_ruleset5_results(fd, image, &chunk, observer) != 0 ||
+			    write_full(fd, &frame, sizeof frame) != 0 ||
+			    write_full(fd, &delta, sizeof delta) != 0 ||
+			    (block->op_bytes != 0 &&
+			     write_full(fd, block->ops, block->op_bytes) != 0)) {
+				free(image);
+				return -1;
+			}
+			*have_base = 1;
+			free(image);
+			return 0;
+		}
+		if (block->kind != (uint32_t)PROTO_PUBLISH_FULL) {
+			free(image);
+			return -1;
+		}
+	}
 	if (send_ruleset5_results(fd, image, &chunk, observer) != 0 ||
 	    send_view(fd, PROTO_VIEW_SNAPSHOT, &snap, (uint32_t)sizeof snap) != 0 ||
 	    (chunk.cell_count != 0 &&
@@ -2100,6 +2161,8 @@ static int send_observation(int fd, uint64_t observer, uint64_t *sent_gen)
 		free(image);
 		return -1;
 	}
+	if (have_base != NULL)
+		*have_base = 1;
 	free(image);
 	return 0;
 }
@@ -2404,11 +2467,13 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 		send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
 		return -1;
 	}
-	if (frame.type == PROTO_VIEW_HEARTBEAT) {
+	if (frame.type == PROTO_VIEW_HEARTBEAT || frame.type == PROTO_VIEW_REQUEST_FULL) {
 		if (frame.nbytes != 0) {
 			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
 			return -1;
 		}
+		if (frame.type == PROTO_VIEW_REQUEST_FULL && control_region != NULL)
+			__atomic_store_n(&control_region->reserved1, 1u, __ATOMIC_RELEASE);
 		return TAKE_HEARTBEAT;
 	}
 	if (frame.type == PROTO_VIEW_SAY) {
@@ -2705,7 +2770,7 @@ static uint64_t map_generation(void)
 	return 0;
 }
 
-static int watch_generation(int fd, uint64_t observer, uint64_t *sent_gen)
+static int watch_generation(int fd, uint64_t observer, uint64_t *sent_gen, int *have_base)
 {
 	uint64_t now;
 	uint64_t got = 0;
@@ -2715,7 +2780,7 @@ static int watch_generation(int fd, uint64_t observer, uint64_t *sent_gen)
 	now = map_generation();
 	if (now == *sent_gen)
 		return 0;
-	if (send_observation(fd, observer, &got) != 0)
+	if (send_observation(fd, observer, &got, have_base) != 0)
 		return -1;
 	*sent_gen = got;
 	return 0;
@@ -2860,6 +2925,8 @@ static void handle_client(int fd)
 	int say_fd = -1;
 	uint64_t say_sent = 0;
 	uint64_t sent_gen = 0;
+	int have_base = 0;
+	int *view_base = NULL;
 	uint32_t seq = 0;
 
 	tv.tv_sec = 5;
@@ -2908,6 +2975,13 @@ static void handle_client(int fd)
 			result.account_id);
 		return;
 	}
+	/* A player client ignores a delta and asks for a full snapshot.
+	 * That full is the next tick, and the world thread sleeps until
+	 * the next command, so the map would skip this generation.
+	 * Keep every player observation a full snapshot. Agents still
+	 * follow the publish block.
+	 */
+	view_base = (result.agent || result.family) ? &have_base : NULL;
 	tv.tv_sec = 0;
 	tv.tv_usec = 0;
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -2938,7 +3012,7 @@ static void handle_client(int fd)
 		entered = 1;
 		if (wait_applied((uint32_t)slot, seq) != 0 ||
 		    send_hello(fd, &result) != 0 ||
-		    send_observation(fd, result.account_id, &sent_gen) != 0) {
+		    send_observation(fd, result.account_id, &sent_gen, view_base) != 0) {
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
@@ -2974,7 +3048,7 @@ static void handle_client(int fd)
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
 			}
-			if (watch_generation(fd, result.account_id, &sent_gen) != 0) {
+			if (watch_generation(fd, result.account_id, &sent_gen, view_base) != 0) {
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
 			}
@@ -3016,14 +3090,14 @@ static void handle_client(int fd)
 			if (taken == TAKE_REFUSED)
 				continue;
 			if (wait_applied((uint32_t)slot, seq) != 0 ||
-			    send_observation(fd, result.account_id, &sent_gen) != 0) {
+			    send_observation(fd, result.account_id, &sent_gen, view_base) != 0) {
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
 			}
 			close_removed(slot, seq, result.account_id);
 		}
 	} else {
-		if (send_hello(fd, &result) != 0 || send_observation(fd, 0, NULL) != 0) {
+		if (send_hello(fd, &result) != 0 || send_observation(fd, 0, NULL, NULL) != 0) {
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
