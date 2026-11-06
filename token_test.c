@@ -23,7 +23,7 @@ int main(void)
 
 	expect(sizeof(struct proto_action) == 104u, "action size");
 	expect(sizeof(struct proto_view_rejection) == 72u, "reject size");
-	expect(sizeof(struct proto_view_result) == 104u, "result size");
+	expect(sizeof(struct proto_view_result) == 120u, "result size");
 	expect(!proto_resume_token_ok(0), "zero rejected");
 	expect(!proto_resume_token_ok(65), "over rejected");
 	expect(proto_resume_token_ok(1), "one accepted");
