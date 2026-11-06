@@ -93,7 +93,7 @@ _Static_assert(sizeof(struct proto_view_snapshot) == 40, "view snapshot");
 _Static_assert(sizeof(struct proto_view_actions) == 8, "view actions");
 _Static_assert(sizeof(struct proto_view_command) == sizeof(struct proto_action),
 	       "view command");
-_Static_assert(sizeof(struct proto_view_rejection) == 8, "view rejection");
+_Static_assert(sizeof(struct proto_view_rejection) == 72u, "view rejection");
 _Static_assert(sizeof(struct proto_view_say) == 112u, "say record");
 
 #define COMM_CNF "/etc/gamed/communication.cnf"
@@ -1781,6 +1781,14 @@ static int send_ruleset5_results(int fd, const unsigned char *image,
 		body.action_id = results[i].action_id;
 		body.result_code = results[i].result_code;
 		body.detail = results[i].detail;
+		body.token_len = results[i].token_len;
+		if (results[i].token_len > 0) {
+			uint16_t n = results[i].token_len;
+
+			if (n > PROTO_RESUME_TOKEN_MAX)
+				n = (uint16_t)PROTO_RESUME_TOKEN_MAX;
+			memcpy(body.resume_token, results[i].resume_token, n);
+		}
 		if (send_view(fd, PROTO_VIEW_RESULT, &body, (uint32_t)sizeof body) != 0)
 			return -1;
 	}
@@ -2155,13 +2163,12 @@ static int action_is_legal(uint64_t observer, uint16_t action_id)
 	return found;
 }
 
-static int send_reject(int fd, uint16_t reason, uint32_t action_id)
+static int send_reject(int fd, uint16_t reason, uint32_t action_id,
+		       const struct proto_action *cmd)
 {
 	struct proto_view_rejection body;
 
-	memset(&body, 0, sizeof body);
-	body.reason = reason;
-	body.action_id = action_id;
+	proto_view_reject_echo(&body, reason, action_id, cmd);
 	return send_view(fd, PROTO_VIEW_REJECT, &body, (uint32_t)sizeof body);
 }
 
@@ -2381,12 +2388,12 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 	if (frame.magic != PROTO_VIEW_MAGIC ||
 	    frame.version != (uint16_t)PROTO_LAYOUT_VERSION ||
 	    frame.reserved != 0) {
-		send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0);
+		send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
 		return -1;
 	}
 	if (frame.type == PROTO_VIEW_HEARTBEAT) {
 		if (frame.nbytes != 0) {
-			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0);
+			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
 			return -1;
 		}
 		return TAKE_HEARTBEAT;
@@ -2398,7 +2405,7 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 		if (frame.nbytes != sizeof said ||
 		    read_full(fd, &said, sizeof said) != 0 ||
 		    !say_ok(&said)) {
-			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0);
+			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
 			return -1;
 		}
 		publish_say(actor, said.text, said.text_len, said.name, said.name_len);
@@ -2408,19 +2415,25 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 	    frame.nbytes != sizeof cmd ||
 	    read_full(fd, &cmd, sizeof cmd) != 0 ||
 	    cmd.action.seq != 0) {
-		send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, cmd.action.action_id);
+		send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, cmd.action.action_id, &cmd.action);
 		return -1;
 	}
-	cmd.action.reserved0 = 0;
+	if (!proto_resume_token_ok(cmd.action.token_len)) {
+		send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, cmd.action.action_id, &cmd.action);
+		return -1;
+	}
+	memset(cmd.action.resume_token + cmd.action.token_len, 0,
+	       (size_t)PROTO_RESUME_TOKEN_MAX - cmd.action.token_len);
 	cmd.action.reserved1 = 0;
 	if (!action_is_legal(actor, cmd.action.action_id)) {
-		if (send_reject(fd, PROTO_VIEW_REJECT_NOT_ALLOWED, cmd.action.action_id) != 0)
+		if (send_reject(fd, PROTO_VIEW_REJECT_NOT_ALLOWED, cmd.action.action_id,
+				&cmd.action) != 0)
 			return -1;
 		return TAKE_REFUSED;
 	}
 	queued = enqueue_command(session, &cmd.action, actor, NULL, seq_out);
 	if (queued == 1) {
-		send_reject(fd, PROTO_VIEW_REJECT_QUEUE_FULL, cmd.action.action_id);
+		send_reject(fd, PROTO_VIEW_REJECT_QUEUE_FULL, cmd.action.action_id, &cmd.action);
 		return -1;
 	}
 	if (queued != 0)
@@ -2456,11 +2469,17 @@ static int post_action(uint32_t session, uint16_t action_id, uint64_t actor, uin
 		       const struct proto_enter *enter, uint32_t *seq)
 {
 	struct proto_action cmd;
+	struct proto_enter annex;
+	const struct proto_enter *use = enter;
 
 	memset(&cmd, 0, sizeof cmd);
 	cmd.action_id = action_id;
-	cmd.reserved0 = kind;
-	if (enqueue_command(session, &cmd, actor, enter, seq) != 0)
+	if (enter != NULL && action_id == (uint16_t)PROTO_ACTION_ENTER) {
+		annex = *enter;
+		annex.reserved0 = kind;
+		use = &annex;
+	}
+	if (enqueue_command(session, &cmd, actor, use, seq) != 0)
 		return -1;
 	return 0;
 }

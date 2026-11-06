@@ -6,9 +6,15 @@ MYSQL_CFLAGS := $(shell pkg-config --cflags libmariadb)
 MYSQL_LIBS := $(shell pkg-config --libs libmariadb)
 CRYPTO_LIBS := $(shell pkg-config --libs libcrypto)
 
-.PHONY: all clean
+.PHONY: all test clean
 
 all: build/communication
+
+test: build/token_test
+	./build/token_test
+
+build/token_test: token_test.c | build
+	$(CC) $(CFLAGS) -o $@ token_test.c
 
 build:
 	mkdir -p build
