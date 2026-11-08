@@ -43,7 +43,12 @@
  * arrive without a command. A HEARTBEAT frame has an empty payload.
  * It refreshes activity. A player heartbeat also refreshes the
  * active_player expiry. An agent or family heartbeat does not. It is not
- * queued. A SAY frame is a spoken line. This process keeps a ring
+ * queued. A GM frame is accepted only from a game-master account.
+ * This process dials the agent-control host and port named in the game
+ * config and writes the same proto_gm_admin bytes on that TCP connection.
+ * The reply is proto_gm_reply. The frame is not queued. A missing address
+ * or a refused connection replies status 4 down. A SAY frame is a spoken
+ * line. This process keeps a ring
  * of those lines and writes each one to every live connection. It
  * is not queued and it is not a ruleset action. A connection with
  * no frame for 10 minutes, or past a player expiry deadline, is
@@ -83,6 +88,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -106,7 +112,8 @@ enum {
 	TAKE_QUEUED = 1,
 	TAKE_REFUSED = 2,
 	TAKE_HEARTBEAT = 3,
-	TAKE_SAY = 4
+	TAKE_SAY = 4,
+	TAKE_GM = 5
 };
 
 enum {
@@ -257,6 +264,8 @@ static int wait_ready(struct proto_control_region *region)
 /* Catalog config_name, taken from the --config file stem. Empty
  * until that path is accepted. */
 static char log_game[64];
+static struct sockaddr_in agent_control;
+static int agent_control_on;
 
 static void set_log_game(const char *path)
 {
@@ -2475,6 +2484,97 @@ static void drain_say_fd(int efd)
  * -1 ends the connection. A bad frame or a full queue does that
  * after the rejection is written, when the write succeeds.
  */
+static int sender_is_master(int slot);
+
+static void gm_local_reply(struct proto_gm_reply *out, const struct proto_gm_admin *req,
+			   uint16_t status, const char *why)
+{
+	char text[160];
+	char worker[32];
+	char selector[32];
+
+	memset(out, 0, sizeof *out);
+	memcpy(worker, req->worker, req->worker_len);
+	worker[req->worker_len] = '\0';
+	selector[0] = '\0';
+	if (req->selector_len > 0) {
+		memcpy(selector, req->selector, req->selector_len);
+		selector[req->selector_len] = '\0';
+	}
+	out->op = req->op;
+	out->status = status;
+	if (req->op == (uint16_t)PROTO_GM_SLOTS)
+		snprintf(text, sizeof text, "slots %s status %u %s", worker, status, why);
+	else if (req->op == (uint16_t)PROTO_GM_UNLOAD)
+		snprintf(text, sizeof text, "unload %s %u status %u %s", worker, req->slot,
+			 status, why);
+	else
+		snprintf(text, sizeof text, "load %s %u %s %d status %u %s", worker, req->slot,
+			 selector, req->caste_id, status, why);
+	out->text_len = (uint16_t)strlen(text);
+	if (out->text_len > 0 && out->text_len <= PROTO_GM_TEXT_MAX)
+		memcpy(out->text, text, out->text_len);
+}
+
+static int gm_exchange(const struct proto_gm_admin *req, struct proto_gm_reply *out)
+{
+	struct proto_frame frame;
+	struct proto_frame got;
+	struct timeval tv;
+	int fd;
+
+	if (!agent_control_on) {
+		gm_local_reply(out, req, 4, "down");
+		return 0;
+	}
+	fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0) {
+		gm_local_reply(out, req, 4, "down");
+		return 0;
+	}
+	if (connect(fd, (struct sockaddr *)&agent_control, sizeof agent_control) != 0) {
+		close(fd);
+		gm_local_reply(out, req, 4, "down");
+		return 0;
+	}
+	tv.tv_sec = 35;
+	tv.tv_usec = 0;
+	if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0 ||
+	    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) != 0) {
+		close(fd);
+		gm_local_reply(out, req, 4, "down");
+		return 0;
+	}
+	memset(&frame, 0, sizeof frame);
+	frame.magic = PROTO_VIEW_MAGIC;
+	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+	frame.type = (uint16_t)PROTO_VIEW_GM;
+	frame.nbytes = (uint32_t)sizeof *req;
+	if (write_full(fd, &frame, sizeof frame) != 0 ||
+	    write_full(fd, req, sizeof *req) != 0) {
+		close(fd);
+		gm_local_reply(out, req, 4, "down");
+		return 0;
+	}
+	memset(&got, 0, sizeof got);
+	memset(out, 0, sizeof *out);
+	if (read_full(fd, &got, sizeof got) != 0 ||
+	    got.magic != PROTO_VIEW_MAGIC ||
+	    got.version != (uint16_t)PROTO_LAYOUT_VERSION ||
+	    got.type != (uint16_t)PROTO_VIEW_GM_REPLY ||
+	    got.reserved != 0 || got.nbytes != (uint32_t)sizeof *out ||
+	    read_full(fd, out, sizeof *out) != 0 ||
+	    out->reserved != 0 || out->text_len > PROTO_GM_TEXT_MAX) {
+		int timed = errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT;
+
+		close(fd);
+		gm_local_reply(out, req, 4, timed ? "timeout" : "down");
+		return 0;
+	}
+	close(fd);
+	return 0;
+}
+
 static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_out)
 {
 	struct proto_frame frame;
@@ -2518,6 +2618,29 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 		}
 		publish_say(actor, said.text, said.text_len, said.name, said.name_len);
 		return TAKE_SAY;
+	}
+	if (frame.type == PROTO_VIEW_GM) {
+		struct proto_gm_admin body;
+		struct proto_gm_reply reply;
+
+		memset(&body, 0, sizeof body);
+		memset(&reply, 0, sizeof reply);
+		if (frame.nbytes != sizeof body ||
+		    read_full(fd, &body, sizeof body) != 0 ||
+		    !proto_gm_admin_ok(&body)) {
+			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
+			return -1;
+		}
+		if (!sender_is_master((int)session)) {
+			if (send_reject(fd, PROTO_VIEW_REJECT_NOT_ALLOWED, 0, NULL) != 0)
+				return -1;
+			return TAKE_REFUSED;
+		}
+		gm_exchange(&body, &reply);
+		if (send_view(fd, (uint16_t)PROTO_VIEW_GM_REPLY, &reply,
+			      (uint32_t)sizeof reply) != 0)
+			return -1;
+		return TAKE_GM;
 	}
 	if (frame.type == PROTO_VIEW_CAPABILITY) {
 		uint8_t text[PROTO_CAPABILITY_MAX];
@@ -3136,7 +3259,7 @@ static void handle_client(int fd)
 					submit_job(JOB_TOUCH, NULL, result.account_id, 0, NULL);
 				continue;
 			}
-			if (taken == TAKE_SAY) {
+			if (taken == TAKE_SAY || taken == TAKE_GM) {
 				note_activity(slot, 0);
 				continue;
 			}
@@ -3211,6 +3334,93 @@ static const struct sim_ruleset *match_ruleset(const char *name)
 	if (ruleset_ok(candidate, name))
 		return candidate;
 	return NULL;
+}
+
+/* 0 when agent-control is absent or one IPv4 host:port. -1 when the
+ * key is repeated or the value is not an address and a port.
+ */
+static int read_agent_control(const char *path)
+{
+	FILE *fp;
+	char line[1024];
+	char host[INET_ADDRSTRLEN];
+	int found = 0;
+	int port = 0;
+
+	memset(&agent_control, 0, sizeof agent_control);
+	agent_control_on = 0;
+	host[0] = '\0';
+	fp = fopen(path, "r");
+	if (fp == NULL) {
+		if (errno == ENOENT)
+			return 0;
+		note("cannot read %s: %s\n", path, strerror(errno));
+		return -1;
+	}
+	while (fgets(line, sizeof line, fp) != NULL) {
+		char *p = line;
+		char *eq;
+		char *value;
+		char *colon;
+		char *end = NULL;
+		long n;
+		struct in_addr addr;
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (*p == '\0' || *p == '#' || *p == '\n')
+			continue;
+		eq = strchr(p, '=');
+		if (eq == NULL)
+			continue;
+		*eq = '\0';
+		if (strcmp(p, "agent-control") != 0)
+			continue;
+		if (found) {
+			note("bad agent-control in %s\n", path);
+			fclose(fp);
+			return -1;
+		}
+		value = eq + 1;
+		value[strcspn(value, "\r\n")] = '\0';
+		colon = strrchr(value, ':');
+		if (colon == NULL || colon == value || colon[1] == '\0') {
+			note("bad agent-control in %s\n", path);
+			fclose(fp);
+			return -1;
+		}
+		*colon = '\0';
+		if (strlen(value) >= sizeof host || inet_pton(AF_INET, value, &addr) != 1) {
+			note("bad agent-control in %s\n", path);
+			fclose(fp);
+			return -1;
+		}
+		errno = 0;
+		n = strtol(colon + 1, &end, 10);
+		if (errno != 0 || end == NULL || *end != '\0' || n < 1 || n > 65535) {
+			note("bad agent-control in %s\n", path);
+			fclose(fp);
+			return -1;
+		}
+		memcpy(host, value, strlen(value) + 1);
+		port = (int)n;
+		agent_control.sin_family = AF_INET;
+		agent_control.sin_addr = addr;
+		agent_control.sin_port = htons((uint16_t)port);
+		found = 1;
+	}
+	if (ferror(fp)) {
+		note("cannot read %s: %s\n", path, strerror(errno));
+		fclose(fp);
+		return -1;
+	}
+	fclose(fp);
+	agent_control_on = found;
+	if (found)
+		note("agent control %s:%d\n", host, port);
+	else
+		note("agent control: none\n");
+	return 0;
 }
 
 /* 0 when ruleset_name is readable. A missing key, a missing file,
@@ -3352,6 +3562,8 @@ int main(int argc, char **argv)
 	set_log_game(config_path);
 	note_build();
 	if (read_ruleset_name(config_path, chosen, sizeof chosen) != 0)
+		return 1;
+	if (read_agent_control(config_path) != 0)
 		return 1;
 	ruleset = match_ruleset(chosen);
 	if (ruleset == NULL) {
