@@ -4,28 +4,27 @@
  * Each accepted socket is one thread, up to the session cap. A
  * client sends one login frame. Type PROTO_LOGIN_KEY matches
  * active_player. Type PROTO_LOGIN_AGENT matches that game's agent
- * table. Type PROTO_LOGIN_AGENT_FAMILY matches family. An agent or
- * a family skips expiry and does not write active_player. MySQL is
+ * table. An agent skips expiry and does not write active_player.
+ * One agent key may hold many connections, one per loaded caste.
+ * MySQL is
  * read on the logging thread at login only. This
  * process hashes the 32 raw key bytes either way. The logging
  * thread matches the hash and writes the communication log. That
  * thread is the only one that holds the database connection. On
  * success a player login asks the simulation to place that account's
  * object, then this process sends one view HELLO, one snapshot, and
- * one actions message. An agent or a family does not ENTER. Both
- * still receive HELLO and the snapshot. send_observation already
+ * one actions message. An agent does not ENTER. It still receives
+ * HELLO and the snapshot. send_observation already
  * copies the map when the account has no body. entered stays 0, so
  * the socket close does not post LEAVE. An agent uses the same view
  * frames. Its HELLO account id is PROTO_AGENT_ACTOR_BASE plus the
- * agent table id, and its kind is PROTO_ACCOUNT_AGENT. A family
- * HELLO account id is PROTO_FAMILY_ACTOR_BASE plus the family table
- * id, and its kind is PROTO_ACCOUNT_FAMILY. The counted name on
+ * agent table id, and its kind is PROTO_ACCOUNT_AGENT. Sockets of
+ * one key share that account. The counted name on
  * HELLO is the display name. A player ENTER carries the optional
- * spawn string. A family login does not read a roster. roster_n
- * stays 0. On failure it writes a denial and
+ * spawn string. roster_n stays 0. On failure it writes a denial and
  * closes, and one stderr line names the peer and the check that
  * failed. The key and the hash are not on that line. A denial
- * before a match leaves user_id, agent_id, and family_id null. There is no
+ * before a match leaves user_id and agent_id null. There is no
  * error body. It maps the control region and
  * waits until the simulation publishes ready. A published map is
  * mapped read-only. The snapshot carries that chunk's cells and
@@ -44,7 +43,7 @@
  * sent when the map generation changes, so other players' moves
  * arrive without a command. A HEARTBEAT frame has an empty payload.
  * It refreshes activity. A player heartbeat also refreshes the
- * active_player expiry. An agent or family heartbeat does not. It is not
+ * active_player expiry. An agent heartbeat does not. It is not
  * queued. A GM frame is accepted only from a game-master account.
  * This process dials the agent-control host and port named in the game
  * config and writes the same proto_gm_admin bytes on that TCP connection.
@@ -54,15 +53,15 @@
  * of those lines and writes each one to every live connection. It
  * is not queued and it is not a ruleset action. A connection with
  * no frame for 10 minutes, or past a player expiry deadline, is
- * shut down. An agent or family deadline stays 0, so only silence closes
+ * shut down. An agent deadline stays 0, so only silence closes
  * that socket. The disconnect path logs why that socket ended.
- * A player row is deleted. An agent row stays. A family row stays.
- * The log row carries the agent table id or the family table id,
- * not the shifted account id. A second login of a player or an
- * agent logs disconnect_second_login and does not delete the row.
- * A family may hold one connection per loaded caste. Those sockets
+ * A player row is deleted. An agent row stays.
+ * The log row carries the agent table id,
+ * not the shifted account id. A second login of a player
+ * logs disconnect_second_login and does not delete the row.
+ * A second socket of an agent account is accepted. Those sockets
  * share one account id. SIGTERM clears every active_player row before
- * the process exits. It does not delete agent or family rows.
+ * the process exits. It does not delete agent rows.
  * The next process clears the table again before it accepts.
  */
 
@@ -158,7 +157,6 @@ struct conn_slot {
 	int down;
 	int reason;
 	int agent;
-	int family;
 	uint16_t kind;
 	uint64_t user_id;
 	int64_t activity;
@@ -170,12 +168,10 @@ struct conn_slot {
 struct job_result {
 	int accept;
 	int agent;
-	int family;
 	uint64_t account_id;
 	uint16_t kind;
 	uint16_t identity_kind;
 	uint64_t expires_unix;
-	uint64_t family_table_id;
 	uint8_t name_len;
 	uint8_t spawn_len;
 	uint8_t roster_n;
@@ -632,8 +628,7 @@ static int db_live(MYSQL **db)
 	return *db == NULL ? -1 : 0;
 }
 
-static int log_event(MYSQL *db, const char *kind, int with_user, uint64_t user_id,
-		     int with_agent, uint64_t agent_id, int with_family, uint64_t family_id)
+static int log_event(MYSQL *db, const char *kind, int with_user, uint64_t user_id, int with_agent, uint64_t agent_id)
 {
 	MYSQL_STMT *st;
 	char sql[256];
@@ -641,12 +636,11 @@ static int log_event(MYSQL *db, const char *kind, int with_user, uint64_t user_i
 	unsigned long kind_len;
 	char user_null;
 	char agent_null;
-	char family_null;
-	MYSQL_BIND binds[4];
+	MYSQL_BIND binds[3];
 
 	n = snprintf(sql, sizeof sql,
 		"INSERT INTO `%s`.communication_log "
-		"(event_kind, user_id, agent_id, family_id) VALUES (?, ?, ?, ?)",
+		"(event_kind, user_id, agent_id) VALUES (?, ?, ?)",
 		game_database);
 	if (n < 0 || (size_t)n >= sizeof sql)
 		return -1;
@@ -661,7 +655,6 @@ static int log_event(MYSQL *db, const char *kind, int with_user, uint64_t user_i
 	kind_len = (unsigned long)strlen(kind);
 	user_null = with_user ? 0 : 1;
 	agent_null = with_agent ? 0 : 1;
-	family_null = with_family ? 0 : 1;
 	memset(binds, 0, sizeof binds);
 	binds[0].buffer_type = MYSQL_TYPE_STRING;
 	binds[0].buffer = (void *)kind;
@@ -675,10 +668,6 @@ static int log_event(MYSQL *db, const char *kind, int with_user, uint64_t user_i
 	binds[2].buffer = &agent_id;
 	binds[2].is_unsigned = 1;
 	binds[2].is_null = &agent_null;
-	binds[3].buffer_type = MYSQL_TYPE_LONGLONG;
-	binds[3].buffer = &family_id;
-	binds[3].is_unsigned = 1;
-	binds[3].is_null = &family_null;
 	if (mysql_stmt_bind_param(st, binds) != 0 || mysql_stmt_execute(st) != 0) {
 		note("log: errno %d\n", mysql_stmt_errno(st));
 		mysql_stmt_close(st);
@@ -1030,19 +1019,19 @@ static int match_key(MYSQL *db, const char *hash, struct job_result *result)
 	mysql_stmt_close(st);
 	if (fetch != 0 || user_null || hash_null || user_id == 0 ||
 	    !hash_matches(hash_null ? NULL : stored, hash_null ? 0 : stored_len, hash)) {
-		log_event(db, "denial", 0, 0, 0, 0, 0, 0);
+		log_event(db, "denial", 0, 0, 0, 0);
 		result->reason = "unknown key";
 		return 0;
 	}
 	if (non_null || non_expiring != 0) {
-		log_event(db, "denial", 0, 0, 0, 0, 0, 0);
+		log_event(db, "denial", 0, 0, 0, 0);
 		result->account_id = user_id;
 		result->reason = "non-expiring";
 		return 0;
 	}
 	now = time(NULL);
 	if (exp_null || now < 0 || expires <= (uint64_t)now) {
-		log_event(db, "denial", 0, 0, 0, 0, 0, 0);
+		log_event(db, "denial", 0, 0, 0, 0);
 		result->account_id = user_id;
 		result->reason = "expired";
 		return 0;
@@ -1051,7 +1040,7 @@ static int match_key(MYSQL *db, const char *hash, struct job_result *result)
 		int role = role_kind(db, user_id, &kind);
 
 		if (role != 0) {
-			log_event(db, "denial", 0, 0, 0, 0, 0, 0);
+			log_event(db, "denial", 0, 0, 0, 0);
 			result->account_id = user_id;
 			result->reason = role < 0 ? "database down" : "not a member";
 			return 0;
@@ -1063,7 +1052,7 @@ static int match_key(MYSQL *db, const char *hash, struct job_result *result)
 		result->reason = "database down";
 		return -1;
 	}
-	if (log_event(db, "connection", 1, user_id, 0, 0, 0, 0) != 0) {
+	if (log_event(db, "connection", 1, user_id, 0, 0) != 0) {
 		result->reason = "database down";
 		return -1;
 	}
@@ -1162,13 +1151,13 @@ static int match_agent(MYSQL *db, const char *hash, struct job_result *result)
 	if (fetch != 0 || id_null || hash_null || agent_id == 0 ||
 	    !hash_matches(hash_null ? NULL : stored, hash_null ? 0 : stored_len, hash)) {
 		explicit_bzero(stored, sizeof stored);
-		log_event(db, "denial", 0, 0, 0, 0, 0, 0);
+		log_event(db, "denial", 0, 0, 0, 0);
 		result->reason = "unknown key";
 		return 0;
 	}
 	explicit_bzero(stored, sizeof stored);
 	if (agent_id >= PROTO_AGENT_ACTOR_BASE) {
-		log_event(db, "denial", 0, 0, 1, agent_id, 0, 0);
+		log_event(db, "denial", 0, 0, 1, agent_id);
 		result->reason = "agent id";
 		return 0;
 	}
@@ -1189,127 +1178,13 @@ static int match_agent(MYSQL *db, const char *hash, struct job_result *result)
 		if (profile > 0)
 			take_name(result, agent_name, name_len, name_null);
 	}
-	if (log_event(db, "connection", 0, 0, 1, agent_id, 0, 0) != 0) {
+	if (log_event(db, "connection", 0, 0, 1, agent_id) != 0) {
 		result->reason = "database down";
 		return -1;
 	}
 	result->accept = 1;
 	note("catalog %llu agent %llu connected\n",
 		(unsigned long long)catalog_id, (unsigned long long)agent_id);
-	return 0;
-}
-
-/* One family key may log in once per loaded caste. The roster stays
- * empty. family_actor is not read. The rows are not spawned.
- */
-static int match_family(MYSQL *db, const char *hash, struct job_result *result)
-{
-	MYSQL_STMT *st;
-	MYSQL_BIND in;
-	MYSQL_BIND out[4];
-	char sql[256];
-	char stored[256];
-	char family_name[33];
-	char spawn[65];
-	unsigned long stored_len = 0;
-	unsigned long name_len = 0;
-	unsigned long spawn_len = 0;
-	unsigned long hash_len;
-	uint64_t family_id = 0;
-	char id_null = 0;
-	char hash_null = 0;
-	char name_null = 0;
-	char spawn_null = 0;
-	int fetch;
-	int n;
-
-	memset(result, 0, sizeof *result);
-	n = snprintf(sql, sizeof sql,
-		"SELECT id, key_hash, family_name, spawn_location "
-		"FROM `%s`.family WHERE key_hash = ?",
-		game_database);
-	if (n < 0 || (size_t)n >= sizeof sql)
-		return -1;
-	st = mysql_stmt_init(db);
-	if (st == NULL)
-		return -1;
-	if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0) {
-		note("login: errno %d\n", mysql_stmt_errno(st));
-		mysql_stmt_close(st);
-		return -1;
-	}
-	hash_len = 64;
-	memset(&in, 0, sizeof in);
-	in.buffer_type = MYSQL_TYPE_STRING;
-	in.buffer = (void *)hash;
-	in.buffer_length = hash_len;
-	in.length = &hash_len;
-	memset(out, 0, sizeof out);
-	memset(stored, 0, sizeof stored);
-	memset(family_name, 0, sizeof family_name);
-	memset(spawn, 0, sizeof spawn);
-	out[0].buffer_type = MYSQL_TYPE_LONGLONG;
-	out[0].buffer = &family_id;
-	out[0].is_unsigned = 1;
-	out[0].is_null = &id_null;
-	out[1].buffer_type = MYSQL_TYPE_STRING;
-	out[1].buffer = stored;
-	out[1].buffer_length = sizeof stored;
-	out[1].length = &stored_len;
-	out[1].is_null = &hash_null;
-	out[2].buffer_type = MYSQL_TYPE_STRING;
-	out[2].buffer = family_name;
-	out[2].buffer_length = sizeof family_name;
-	out[2].length = &name_len;
-	out[2].is_null = &name_null;
-	out[3].buffer_type = MYSQL_TYPE_STRING;
-	out[3].buffer = spawn;
-	out[3].buffer_length = sizeof spawn;
-	out[3].length = &spawn_len;
-	out[3].is_null = &spawn_null;
-	if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_bind_result(st, out) != 0 ||
-	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
-		note("login: errno %d\n", mysql_stmt_errno(st));
-		mysql_stmt_close(st);
-		return -1;
-	}
-	fetch = mysql_stmt_fetch(st);
-	if (fetch == 1) {
-		note("login: errno %d\n", mysql_stmt_errno(st));
-		mysql_stmt_close(st);
-		explicit_bzero(stored, sizeof stored);
-		return -1;
-	}
-	mysql_stmt_close(st);
-	if (fetch != 0 || id_null || hash_null || family_id == 0 ||
-	    !hash_matches(hash_null ? NULL : stored, hash_null ? 0 : stored_len, hash)) {
-		explicit_bzero(stored, sizeof stored);
-		log_event(db, "denial", 0, 0, 0, 0, 0, 0);
-		result->reason = "unknown key";
-		return 0;
-	}
-	explicit_bzero(stored, sizeof stored);
-	if (family_id >= PROTO_AGENT_ACTOR_BASE - PROTO_FAMILY_ACTOR_BASE) {
-		log_event(db, "denial", 0, 0, 0, 0, 1, family_id);
-		result->reason = "family id";
-		return 0;
-	}
-	result->family = 1;
-	result->family_table_id = family_id;
-	result->account_id = PROTO_FAMILY_ACTOR_BASE + family_id;
-	result->kind = (uint16_t)PROTO_ACCOUNT_FAMILY;
-	result->identity_kind = (uint16_t)PROTO_IDENTITY_FAMILY;
-	result->expires_unix = 0;
-	take_name(result, family_name, name_len, name_null);
-	take_spawn(result, spawn, spawn_len, spawn_null);
-	result->roster_n = 0;
-	if (log_event(db, "connection", 0, 0, 0, 0, 1, family_id) != 0) {
-		result->reason = "database down";
-		return -1;
-	}
-	result->accept = 1;
-	note("catalog %llu family %llu connected\n",
-		(unsigned long long)catalog_id, (unsigned long long)family_id);
 	return 0;
 }
 
@@ -1415,7 +1290,7 @@ static int run_job(MYSQL **db, int kind, const char *hash, uint64_t user, int re
 		return 0;
 	}
 	if (kind == JOB_DENIAL) {
-		log_event(*db, "denial", 0, 0, 0, 0, 0, 0);
+		log_event(*db, "denial", 0, 0, 0, 0);
 		return 0;
 	}
 	if (kind == JOB_DISC || kind == JOB_DISC_KEEP) {
@@ -1431,15 +1306,10 @@ static int run_job(MYSQL **db, int kind, const char *hash, uint64_t user, int re
 		else
 			event = disconnect_kind(reason);
 		if (agent) {
-			if (log_event(*db, event, 0, 0, 1, agent_id, 0, 0) != 0)
-				note("disconnection was not logged\n");
-		} else if (user >= PROTO_FAMILY_ACTOR_BASE) {
-			uint64_t family_id = user - PROTO_FAMILY_ACTOR_BASE;
-
-			if (log_event(*db, event, 0, 0, 0, 0, 1, family_id) != 0)
+			if (log_event(*db, event, 0, 0, 1, agent_id) != 0)
 				note("disconnection was not logged\n");
 		} else {
-			if (log_event(*db, event, 1, user, 0, 0, 0, 0) != 0)
+			if (log_event(*db, event, 1, user, 0, 0) != 0)
 				note("disconnection was not logged\n");
 			if (kind == JOB_DISC && delete_active(*db, user) != 0)
 				note("active_player row was not deleted\n");
@@ -1453,22 +1323,14 @@ static int run_job(MYSQL **db, int kind, const char *hash, uint64_t user, int re
 	}
 	if (reason == PROTO_LOGIN_AGENT) {
 		if (match_agent(*db, hash, result) != 0) {
-			log_event(*db, "denial", 0, 0, 0, 0, 0, 0);
-			if (result->reason == NULL)
-				result->reason = "database down";
-		}
-		return 0;
-	}
-	if (reason == PROTO_LOGIN_AGENT_FAMILY) {
-		if (match_family(*db, hash, result) != 0) {
-			log_event(*db, "denial", 0, 0, 0, 0, 0, 0);
+			log_event(*db, "denial", 0, 0, 0, 0);
 			if (result->reason == NULL)
 				result->reason = "database down";
 		}
 		return 0;
 	}
 	if (match_key(*db, hash, result) != 0) {
-		log_event(*db, "denial", 0, 0, 0, 0, 0, 0);
+		log_event(*db, "denial", 0, 0, 0, 0);
 		if (result->reason == NULL)
 			result->reason = "database down";
 		return 0;
@@ -2393,21 +2255,17 @@ static void gm_local_reply(struct proto_gm_reply *out, const struct proto_gm_adm
 	gm_copy_name(worker, sizeof worker, req->worker, req->worker_len);
 	gm_copy_name(key, sizeof key, req->key, req->key_len);
 	gm_copy_name(script, sizeof script, req->script, req->script_len);
-	if (req->op == (uint16_t)PROTO_GM_UNLOAD && req->kind == 3)
+	if (req->op == (uint16_t)PROTO_GM_UNLOAD)
 		snprintf(display, sizeof display, "%s-%u", script, req->ordinal);
 	out->op = req->op;
 	out->status = status;
 	if (req->op == (uint16_t)PROTO_GM_SLOTS)
 		snprintf(text, sizeof text, "slots %s status %u %s", worker, status, why);
-	else if (req->op == (uint16_t)PROTO_GM_UNLOAD && req->kind == 3)
-		snprintf(text, sizeof text, "unloadfamily %s status %u %s", display, status, why);
 	else if (req->op == (uint16_t)PROTO_GM_UNLOAD)
-		snprintf(text, sizeof text, "unloadagent %s status %u %s", key, status, why);
-	else if (req->kind == 3)
-		snprintf(text, sizeof text, "loadfamily %s %s status %u %s", key, script,
+		snprintf(text, sizeof text, "unload %s %s status %u %s", key, display,
 			 status, why);
 	else
-		snprintf(text, sizeof text, "loadagent %s %s status %u %s", key, script,
+		snprintf(text, sizeof text, "load %s %s status %u %s", key, script,
 			 status, why);
 	out->text_len = (uint16_t)strlen(text);
 	if (out->text_len > 0 && out->text_len <= PROTO_GM_TEXT_MAX)
@@ -2659,14 +2517,13 @@ static int claim_slot(int fd, const struct job_result *result)
 	uint32_t i;
 
 	pthread_mutex_lock(&conn_mu);
-	/* A family key has one connection per loaded caste. Those
-	 * sockets share PROTO_FAMILY_ACTOR_BASE + family.id.
+	/* Players refuse a second live login. A second socket of the
+	 * same agent account is accepted. close_account still stops
+	 * only the first socket of that shared account.
 	 */
-	if (!result->family) {
+	if (!result->agent) {
 		for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
-			if (conns[i].on && conns[i].user_id == result->account_id &&
-			    conns[i].agent == result->agent &&
-			    conns[i].family == result->family) {
+			if (conns[i].on && conns[i].user_id == result->account_id) {
 				pthread_mutex_unlock(&conn_mu);
 				return -2;
 			}
@@ -2685,7 +2542,6 @@ static int claim_slot(int fd, const struct job_result *result)
 		conns[i].down = 0;
 		conns[i].reason = COMM_DISC_CLIENT;
 		conns[i].agent = result->agent;
-		conns[i].family = result->family;
 		conns[i].kind = result->kind;
 		conns[i].user_id = result->account_id;
 		conns[i].activity = mono_sec();
@@ -2720,7 +2576,6 @@ static void release_slot(int slot)
 		conns[slot].down = 0;
 		conns[slot].reason = COMM_DISC_CLIENT;
 		conns[slot].agent = 0;
-		conns[slot].family = 0;
 		conns[slot].kind = 0;
 		conns[slot].user_id = 0;
 		conns[slot].deadline = 0;
@@ -3031,8 +2886,7 @@ static void handle_client(int fd)
 		deny_frame(fd, "bad version");
 		return;
 	}
-	if (frame.type != PROTO_LOGIN_KEY && frame.type != PROTO_LOGIN_AGENT &&
-	    frame.type != PROTO_LOGIN_AGENT_FAMILY) {
+	if (frame.type != PROTO_LOGIN_KEY && frame.type != PROTO_LOGIN_AGENT) {
 		deny_frame(fd, "bad type");
 		return;
 	}
@@ -3065,7 +2919,7 @@ static void handle_client(int fd)
 	 * Keep every player observation a full snapshot. Agents still
 	 * follow the publish block.
 	 */
-	view_base = (result.agent || result.family) ? &have_base : NULL;
+	view_base = result.agent ? &have_base : NULL;
 	tv.tv_sec = 0;
 	tv.tv_usec = 0;
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -3078,7 +2932,7 @@ static void handle_client(int fd)
 		return;
 	}
 	if (game_map != NULL) {
-		if (!result.agent && !result.family) {
+		if (!result.agent) {
 			struct proto_enter annex;
 
 			memset(&annex, 0, sizeof annex);
@@ -3087,7 +2941,7 @@ static void handle_client(int fd)
 				memcpy(annex.spawn, result.spawn, result.spawn_len);
 			}
 			annex.identity_kind = result.identity_kind;
-			annex.family_id = result.family ? result.family_table_id : 0;
+			annex.family_id = 0;
 			annex.actor_id = result.account_id;
 			if (post_action((uint32_t)slot, (uint16_t)PROTO_ACTION_ENTER,
 					result.account_id, result.kind, &annex, &seq) != 0) {
@@ -3160,7 +3014,7 @@ static void handle_client(int fd)
 			if (taken == TAKE_CLOSED)
 				break;
 			if (taken == TAKE_HEARTBEAT) {
-				int durable = result.agent || result.family;
+				int durable = result.agent;
 
 				note_activity(slot, durable ? 0 : 1);
 				if (!durable)
