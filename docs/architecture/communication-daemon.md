@@ -116,11 +116,11 @@ and it is not written into the control region. The one ENTER body
 uses the family session actor id, an empty caste, and
 `family_id` from the table. A second login for that family is
 disconnect_second_login and does not delete the family row.
-That refusal is what this process does today. The decided rule,
-in protocol `phase2a-family-protocol.md`, keeps it for an agent
-key and drops it for a family key: further connections of that
-family are accepted, and `caste_id` selects among them. Until
-that change lands, this paragraph is the current behavior.
+The decided rule in `phase2a-family-protocol.md` keeps that
+refusal for an agent key and drops it for a family key. Further
+connections of that family are accepted, one per caste, and
+`caste.id` is presented after `LGN1`. A type 2 or type 3 login
+does not `ENTER`. This paragraph is still the running behavior.
 The slot records a family flag beside the agent flag, so the
 three kinds do not share a slot. The table
 holds `PROTO_CONTROL_REGION_SESSION_CAP` (64) connections. A
@@ -276,10 +276,10 @@ does not map this memory. The worker's login type is
 `PROTO_LOGIN_AGENT`. A family client uses
 `PROTO_LOGIN_AGENT_FAMILY`. After HELLO it speaks the ordinary view
 frames. Today one family account has one socket, and a second
-login of that family is refused above. The roster stored on that
-socket is not a set of extra sockets. The decided rule is one
-socket per loaded script, many of them sharing a family key, with
-that script's units multiplexed on its own socket.
+login of that family is refused above. The decided rule is one
+socket per loaded caste, many of them sharing a family key, with
+that caste's units multiplexed on its own socket. Login does not
+create those units.
 
 Each connection thread owns its socket. It hands plain records to
 the logging thread and waits its turn there. It does not hold the

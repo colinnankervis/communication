@@ -1,16 +1,17 @@
 # Family demux (communication)
 
-Companion to protocol docs/architecture/family-demux.md.
+Companion to protocol `docs/architecture/family-demux.md`.
 
 ## On family login (type 3)
 
-- Load the family_actor roster (already supported).
-- Fan views out per relevant actor_id.
-- Route an inbound command or capability-request to the worker that
-  owns that actor_id.
+- Do not read `family_actor`. That table is removed.
+- Do not `ENTER`. The connection starts with zero bodies.
+- Accept another login of the same family key. The running daemon still refuses it.
+- The slot presents `caste.id` after `LGN1`. That id selects this socket.
+- Fan entity views per unit `actor_id` on that socket.
 
 ## Routing
 
-No shared memory with the message host is required for this.
-Routing is by actor_id on the frames communication already handles.
-A frame without an actor_id is a singleton (the connection's account).
+Routing of a unit frame is by `actor_id` after the caste id has selected the connection. A frame without an `actor_id` is the system frame of that connection, not "the account is the body."
+
+Load and unload go to the agenthost. `spawnunit` and unit death go to the simulation.
