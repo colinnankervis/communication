@@ -116,6 +116,11 @@ and it is not written into the control region. The one ENTER body
 uses the family session actor id, an empty caste, and
 `family_id` from the table. A second login for that family is
 disconnect_second_login and does not delete the family row.
+That refusal is what this process does today. The decided rule,
+in protocol `phase2a-family-protocol.md`, keeps it for an agent
+key and drops it for a family key: further connections of that
+family are accepted, and `caste_id` selects among them. Until
+that change lands, this paragraph is the current behavior.
 The slot records a family flag beside the agent flag, so the
 three kinds do not share a slot. The table
 holds `PROTO_CONTROL_REGION_SESSION_CAP` (64) connections. A
@@ -270,8 +275,11 @@ of this process. The plane host is a child of the master, and it
 does not map this memory. The worker's login type is
 `PROTO_LOGIN_AGENT`. A family client uses
 `PROTO_LOGIN_AGENT_FAMILY`. After HELLO it speaks the ordinary view
-frames. One family login is one socket. The roster is not a set
-of extra sockets.
+frames. Today one family account has one socket, and a second
+login of that family is refused above. The roster stored on that
+socket is not a set of extra sockets. The decided rule is one
+socket per loaded script, many of them sharing a family key, with
+that script's units multiplexed on its own socket.
 
 Each connection thread owns its socket. It hands plain records to
 the logging thread and waits its turn there. It does not hold the
