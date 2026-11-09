@@ -10,17 +10,19 @@
  * process hashes the 32 raw key bytes either way. The logging
  * thread matches the hash and writes the communication log. That
  * thread is the only one that holds the database connection. On
- * success this process asks the simulation to place that account's
- * object, then sends one view HELLO, one snapshot, and one actions
- * message. An agent uses the same view frames. Its HELLO account id
- * is PROTO_AGENT_ACTOR_BASE plus the agent table id, and its kind
- * is PROTO_ACCOUNT_AGENT. A family HELLO account id is
- * PROTO_FAMILY_ACTOR_BASE plus the family table id, and its kind is
- * PROTO_ACCOUNT_FAMILY. The counted name on HELLO is the display
- * name. ENTER for that session carries the optional spawn string.
- * A family login loads at most 16 family_actor rows into this
- * process. Those rows are not spawned and are not written into the
- * control region. On failure it writes a denial and
+ * success a player login asks the simulation to place that account's
+ * object, then this process sends one view HELLO, one snapshot, and
+ * one actions message. An agent or a family does not ENTER. Both
+ * still receive HELLO and the snapshot. send_observation already
+ * copies the map when the account has no body. entered stays 0, so
+ * the socket close does not post LEAVE. An agent uses the same view
+ * frames. Its HELLO account id is PROTO_AGENT_ACTOR_BASE plus the
+ * agent table id, and its kind is PROTO_ACCOUNT_AGENT. A family
+ * HELLO account id is PROTO_FAMILY_ACTOR_BASE plus the family table
+ * id, and its kind is PROTO_ACCOUNT_FAMILY. The counted name on
+ * HELLO is the display name. A player ENTER carries the optional
+ * spawn string. A family login does not read a roster. roster_n
+ * stays 0. On failure it writes a denial and
  * closes, and one stderr line names the peer and the check that
  * failed. The key and the hash are not on that line. A denial
  * before a match leaves user_id, agent_id, and family_id null. There is no
@@ -56,9 +58,10 @@
  * that socket. The disconnect path logs why that socket ended.
  * A player row is deleted. An agent row stays. A family row stays.
  * The log row carries the agent table id or the family table id,
- * not the shifted account id. A second login
- * for the same account logs disconnect_second_login and does not
- * delete the row. SIGTERM clears every active_player row before
+ * not the shifted account id. A second login of a player or an
+ * agent logs disconnect_second_login and does not delete the row.
+ * A family may hold one connection per loaded caste. Those sockets
+ * share one account id. SIGTERM clears every active_player row before
  * the process exits. It does not delete agent or family rows.
  * The next process clears the table again before it accepts.
  */
@@ -951,119 +954,6 @@ static int load_agent_profile(MYSQL *db, uint64_t agent_id, struct job_result *r
 	return 0;
 }
 
-/* 0 the roster fits, including an empty roster. 1 more than
- * COMM_ROSTER_CAP rows. -1 a database error. The rows stay in
- * this process. They are not spawned.
- */
-static int load_roster(MYSQL *db, uint64_t family_id, struct job_result *result)
-{
-	MYSQL_STMT *st;
-	char sql[256];
-	char actor_name[33];
-	char caste[33];
-	unsigned long name_len = 0;
-	unsigned long caste_len = 0;
-	char name_null = 0;
-	char caste_null = 0;
-	char base_null = 0;
-	char single_null = 0;
-	uint64_t actor_base = 0;
-	unsigned char singleton = 0;
-	MYSQL_BIND in;
-	MYSQL_BIND out[4];
-	my_ulonglong rows;
-	int fetch;
-	int n;
-
-	result->roster_n = 0;
-	n = snprintf(sql, sizeof sql,
-		"SELECT actor_base, actor_name, caste, singleton "
-		"FROM `%s`.family_actor WHERE family_id = ? ORDER BY id",
-		game_database);
-	if (n < 0 || (size_t)n >= sizeof sql)
-		return -1;
-	st = mysql_stmt_init(db);
-	if (st == NULL)
-		return -1;
-	if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0) {
-		note("login: errno %d\n", mysql_stmt_errno(st));
-		mysql_stmt_close(st);
-		return -1;
-	}
-	memset(&in, 0, sizeof in);
-	in.buffer_type = MYSQL_TYPE_LONGLONG;
-	in.buffer = &family_id;
-	in.is_unsigned = 1;
-	memset(out, 0, sizeof out);
-	out[0].buffer_type = MYSQL_TYPE_LONGLONG;
-	out[0].buffer = &actor_base;
-	out[0].is_unsigned = 1;
-	out[0].is_null = &base_null;
-	out[1].buffer_type = MYSQL_TYPE_STRING;
-	out[1].buffer = actor_name;
-	out[1].buffer_length = sizeof actor_name;
-	out[1].length = &name_len;
-	out[1].is_null = &name_null;
-	out[2].buffer_type = MYSQL_TYPE_STRING;
-	out[2].buffer = caste;
-	out[2].buffer_length = sizeof caste;
-	out[2].length = &caste_len;
-	out[2].is_null = &caste_null;
-	out[3].buffer_type = MYSQL_TYPE_TINY;
-	out[3].buffer = &singleton;
-	out[3].is_unsigned = 1;
-	out[3].is_null = &single_null;
-	if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_bind_result(st, out) != 0 ||
-	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
-		note("login: errno %d\n", mysql_stmt_errno(st));
-		mysql_stmt_close(st);
-		return -1;
-	}
-	rows = mysql_stmt_num_rows(st);
-	if (rows > COMM_ROSTER_CAP) {
-		mysql_stmt_close(st);
-		return 1;
-	}
-	for (;;) {
-		struct comm_member *member;
-
-		memset(actor_name, 0, sizeof actor_name);
-		memset(caste, 0, sizeof caste);
-		actor_base = 0;
-		singleton = 0;
-		name_len = 0;
-		caste_len = 0;
-		name_null = 0;
-		caste_null = 0;
-		base_null = 0;
-		single_null = 0;
-		fetch = mysql_stmt_fetch(st);
-		if (fetch == MYSQL_NO_DATA)
-			break;
-		if (fetch != 0 && fetch != MYSQL_DATA_TRUNCATED) {
-			note("login: errno %d\n", mysql_stmt_errno(st));
-			mysql_stmt_close(st);
-			return -1;
-		}
-		if (fetch == MYSQL_DATA_TRUNCATED || base_null || name_null || caste_null ||
-		    single_null || actor_base < 1 || singleton > 1 ||
-		    !name_ok(actor_name, name_len) || !name_ok(caste, caste_len) ||
-		    result->roster_n >= COMM_ROSTER_CAP) {
-			mysql_stmt_close(st);
-			return -1;
-		}
-		member = &result->roster[result->roster_n];
-		memset(member, 0, sizeof *member);
-		member->actor_base = actor_base;
-		member->singleton = singleton;
-		memcpy(member->actor_name, actor_name, name_len);
-		memcpy(member->caste, caste, caste_len);
-		result->roster_n++;
-	}
-	mysql_stmt_close(st);
-	return 0;
-}
-
 static int match_key(MYSQL *db, const char *hash, struct job_result *result)
 {
 	MYSQL_STMT *st;
@@ -1309,9 +1199,8 @@ static int match_agent(MYSQL *db, const char *hash, struct job_result *result)
 	return 0;
 }
 
-/* One family socket. The roster is kept on the connection and is
- * not written to the control region. More than COMM_ROSTER_CAP
- * rows denies the login and does not write a connection row.
+/* One family key may log in once per loaded caste. The roster stays
+ * empty. family_actor is not read. The rows are not spawned.
  */
 static int match_family(MYSQL *db, const char *hash, struct job_result *result)
 {
@@ -1333,7 +1222,6 @@ static int match_family(MYSQL *db, const char *hash, struct job_result *result)
 	char spawn_null = 0;
 	int fetch;
 	int n;
-	int roster;
 
 	memset(result, 0, sizeof *result);
 	n = snprintf(sql, sizeof sql,
@@ -1414,18 +1302,7 @@ static int match_family(MYSQL *db, const char *hash, struct job_result *result)
 	result->expires_unix = 0;
 	take_name(result, family_name, name_len, name_null);
 	take_spawn(result, spawn, spawn_len, spawn_null);
-	roster = load_roster(db, family_id, result);
-	if (roster > 0) {
-		log_event(db, "denial", 0, 0, 0, 0, 0, 0);
-		result->reason = "roster full";
-		result->roster_n = 0;
-		return 0;
-	}
-	if (roster != 0) {
-		result->reason = "database down";
-		result->roster_n = 0;
-		return -1;
-	}
+	result->roster_n = 0;
 	if (log_event(db, "connection", 0, 0, 0, 0, 1, family_id) != 0) {
 		result->reason = "database down";
 		return -1;
@@ -2486,31 +2363,52 @@ static void drain_say_fd(int efd)
  */
 static int sender_is_master(int slot);
 
+static void gm_copy_name(char *dst, size_t cap, const uint8_t *src, uint8_t len)
+{
+	if (cap == 0)
+		return;
+	if (len >= cap)
+		len = (uint8_t)(cap - 1);
+	memcpy(dst, src, len);
+	dst[len] = '\0';
+}
+
+/* Status 4 synthesized here never reached the host, so the line has
+ * no worker placement except slots, which names the worker itself.
+ */
 static void gm_local_reply(struct proto_gm_reply *out, const struct proto_gm_admin *req,
 			   uint16_t status, const char *why)
 {
-	char text[160];
+	char text[256];
 	char worker[32];
-	char selector[32];
+	char key[32];
+	char script[32];
+	char display[64];
 
 	memset(out, 0, sizeof *out);
-	memcpy(worker, req->worker, req->worker_len);
-	worker[req->worker_len] = '\0';
-	selector[0] = '\0';
-	if (req->selector_len > 0) {
-		memcpy(selector, req->selector, req->selector_len);
-		selector[req->selector_len] = '\0';
-	}
+	memset(worker, 0, sizeof worker);
+	memset(key, 0, sizeof key);
+	memset(script, 0, sizeof script);
+	memset(display, 0, sizeof display);
+	gm_copy_name(worker, sizeof worker, req->worker, req->worker_len);
+	gm_copy_name(key, sizeof key, req->key, req->key_len);
+	gm_copy_name(script, sizeof script, req->script, req->script_len);
+	if (req->op == (uint16_t)PROTO_GM_UNLOAD && req->kind == 3)
+		snprintf(display, sizeof display, "%s-%u", script, req->ordinal);
 	out->op = req->op;
 	out->status = status;
 	if (req->op == (uint16_t)PROTO_GM_SLOTS)
 		snprintf(text, sizeof text, "slots %s status %u %s", worker, status, why);
+	else if (req->op == (uint16_t)PROTO_GM_UNLOAD && req->kind == 3)
+		snprintf(text, sizeof text, "unloadfamily %s status %u %s", display, status, why);
 	else if (req->op == (uint16_t)PROTO_GM_UNLOAD)
-		snprintf(text, sizeof text, "unload %s %u status %u %s", worker, req->slot,
+		snprintf(text, sizeof text, "unloadagent %s status %u %s", key, status, why);
+	else if (req->kind == 3)
+		snprintf(text, sizeof text, "loadfamily %s %s status %u %s", key, script,
 			 status, why);
 	else
-		snprintf(text, sizeof text, "load %s %u %s %d status %u %s", worker, req->slot,
-			 selector, req->caste_id, status, why);
+		snprintf(text, sizeof text, "loadagent %s %s status %u %s", key, script,
+			 status, why);
 	out->text_len = (uint16_t)strlen(text);
 	if (out->text_len > 0 && out->text_len <= PROTO_GM_TEXT_MAX)
 		memcpy(out->text, text, out->text_len);
@@ -2761,12 +2659,17 @@ static int claim_slot(int fd, const struct job_result *result)
 	uint32_t i;
 
 	pthread_mutex_lock(&conn_mu);
-	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
-		if (conns[i].on && conns[i].user_id == result->account_id &&
-		    conns[i].agent == result->agent &&
-		    conns[i].family == result->family) {
-			pthread_mutex_unlock(&conn_mu);
-			return -2;
+	/* A family key has one connection per loaded caste. Those
+	 * sockets share PROTO_FAMILY_ACTOR_BASE + family.id.
+	 */
+	if (!result->family) {
+		for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+			if (conns[i].on && conns[i].user_id == result->account_id &&
+			    conns[i].agent == result->agent &&
+			    conns[i].family == result->family) {
+				pthread_mutex_unlock(&conn_mu);
+				return -2;
+			}
 		}
 	}
 	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
@@ -3175,24 +3078,29 @@ static void handle_client(int fd)
 		return;
 	}
 	if (game_map != NULL) {
-		struct proto_enter annex;
+		if (!result.agent && !result.family) {
+			struct proto_enter annex;
 
-		memset(&annex, 0, sizeof annex);
-		if (result.spawn_len > 0 && result.spawn_len <= 64) {
-			annex.spawn_len = result.spawn_len;
-			memcpy(annex.spawn, result.spawn, result.spawn_len);
+			memset(&annex, 0, sizeof annex);
+			if (result.spawn_len > 0 && result.spawn_len <= 64) {
+				annex.spawn_len = result.spawn_len;
+				memcpy(annex.spawn, result.spawn, result.spawn_len);
+			}
+			annex.identity_kind = result.identity_kind;
+			annex.family_id = result.family ? result.family_table_id : 0;
+			annex.actor_id = result.account_id;
+			if (post_action((uint32_t)slot, (uint16_t)PROTO_ACTION_ENTER,
+					result.account_id, result.kind, &annex, &seq) != 0) {
+				note_disc(slot, COMM_DISC_ERROR);
+				goto out;
+			}
+			entered = 1;
+			if (wait_applied((uint32_t)slot, seq) != 0) {
+				note_disc(slot, COMM_DISC_ERROR);
+				goto out;
+			}
 		}
-		annex.identity_kind = result.identity_kind;
-		annex.family_id = result.family ? result.family_table_id : 0;
-		annex.actor_id = result.account_id;
-		if (post_action((uint32_t)slot, (uint16_t)PROTO_ACTION_ENTER,
-				result.account_id, result.kind, &annex, &seq) != 0) {
-			note_disc(slot, COMM_DISC_ERROR);
-			goto out;
-		}
-		entered = 1;
-		if (wait_applied((uint32_t)slot, seq) != 0 ||
-		    send_hello(fd, &result) != 0 ||
+		if (send_hello(fd, &result) != 0 ||
 		    send_observation(fd, result.account_id, &sent_gen, view_base) != 0) {
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
