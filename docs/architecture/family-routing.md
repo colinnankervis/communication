@@ -17,7 +17,7 @@ A type 2 or type 3 login does not `ENTER`. The session account is not a unit. Pl
 - `caste_type` names the script file. Two armies of that script are two connections and two ordinals.
 - `actor_id` selects the entity frame on the connection the caste id already picked. It is 1:1 with a body and is not the session account.
 - A frame with no `actor_id` is the system frame. Spawn, death, desires, and inspection use it.
-- A `none` caste has only that frame. `spawnunit` does not create a body for it.
+- A script that should not own a body is never the target of `spawnunit`.
 - Spawn and death arrive on the system frame before the first entity view of that body, and before that view stops.
 - Entity snapshots and deltas are per unit `actor_id`, on that same connection.
 - An inbound command for a unit `actor_id` goes to the connection whose roster contains it.
@@ -28,7 +28,7 @@ A load or attach failure is returned on the agenthost control channel. The host 
 
 ## Player path
 
-Inspection and desire pushes from a player arrive from the message service and are forwarded to the caste loaded to receive them. That caste is the one the family loaded for the role. This cut does not enforce one over-mind per family. A script loaded `none` is the shape that receives those pushes and has no body.
+Inspection and desire pushes from a player arrive from the message service and are forwarded to the caste loaded to receive them. That caste is the one the family loaded for the role. This cut does not enforce one over-mind per family. A script that should not own a body is the shape that receives those pushes.
 
 ## Done
 

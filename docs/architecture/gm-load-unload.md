@@ -8,4 +8,4 @@ Communication accepts the GM admin frame from a game-master account and forwards
 
 `spawnunit` is not forwarded to the agenthost. It is a game-master action on the simulation queue, the same path as `CREATE` and `DESTROY`. The birth and death frames that come back are routed by `caste.id` onto the system frame.
 
-The running process still parses the old admin body, still `ENTER`s an agent or family login, and still closes a second family login. Those three behaviors change with this cut.
+The running process forwards the 108-byte admin body, skips `ENTER` for login types 2 and 3, and accepts a second type-3 login of the same family. System-frame widths stay TBD.

@@ -108,19 +108,10 @@ kind is `PROTO_ACCOUNT_FAMILY`. `expires_unix` is 0. An id of 0
 is an unknown key. An id whose sum would reach the agent band is
 a denial logged with `family_id`. The HELLO name is `family_name`.
 The spawn string is `family.spawn_location`. The logging thread
-then loads `family_actor` rows for that family, ordered by id, at
-most 16. More than 16 is `roster full`: a denial with `user_id`,
-`agent_id`, and `family_id` all null, and no connection row. The
-roster stays on the connection in this process. It is not spawned
-and it is not written into the control region. The one ENTER body
-uses the family session actor id, an empty caste, and
-`family_id` from the table. A second login for that family is
-disconnect_second_login and does not delete the family row.
-The decided rule in `phase2a-family-protocol.md` keeps that
-refusal for an agent key and drops it for a family key. Further
-connections of that family are accepted, one per caste, and
-`caste.id` is presented after `LGN1`. A type 2 or type 3 login
-does not `ENTER`. This paragraph is still the running behavior.
+does not load a roster. A type 2 or type 3 login does not `ENTER`.
+A second type-3 login of the same family is accepted and does not
+delete the family row. The post-login caste-id registration width
+stays TBD.
 The slot records a family flag beside the agent flag, so the
 three kinds do not share a slot. The table
 holds `PROTO_CONTROL_REGION_SESSION_CAP` (64) connections. A
@@ -131,8 +122,7 @@ A refused connection is one line on stderr, written before the
 socket is closed. The line names the peer, from getpeername, and
 the check that failed: timeout, short read, bad magic, bad
 version, bad type, bad size, bad reserved, unknown key, expired,
-non-expiring, not a member, agent id, family id, roster full,
-database down, already
+non-expiring, not a member, agent id, family id, database down, already
 connected, or server full. The account id is included when the
 key had already matched. An unknown agent or family key has no account id.
 A bad frame has no account id. A server-full close before
@@ -320,7 +310,7 @@ start or restart.
 Those statements need UPDATE and DELETE on `active_player`, beside
 the SELECT it uses to match a player key, and SELECT on `agent`,
 `player_profile`, `agent_profile`, `family` (including
-`key_hash`), and `family_actor`.
+`key_hash`). It does not read `family_actor`.
 It can read membership and insert its log, including `agent_id`
 and `family_id`.
 It cannot create a database or advance the catalog. MySQL runs on
