@@ -19,7 +19,17 @@
  * the socket close does not post LEAVE. An agent uses the same view
  * frames. Its HELLO account id is PROTO_AGENT_ACTOR_BASE plus the
  * agent table id, and its kind is PROTO_ACCOUNT_AGENT. Sockets of
- * one key share that account. The counted name on
+ * one key share that account. After HELLO the worker sends one
+ * PROTO_VIEW_CASTE frame. caste_id 0 is a memory load and is not a
+ * spawn target. Any other id is checked against caste and
+ * worker_slot, and against the other live sockets. A failure closes
+ * the socket and does not delete the caste row. Birth and death are
+ * PROTO_VIEW_ROSTER frames written from the published object before
+ * each observation. Commands on that socket keep a unit actor id
+ * only when it was admitted. Results, affordances, and cargo for a
+ * unit go only to that socket. PROTO_ACTION_SPAWNUNIT is queued only
+ * when a socket is registered for the caste, with reserved1 set to
+ * that socket's agent account. The counted name on
  * HELLO is the display name. A player ENTER carries the optional
  * spawn string. roster_n stays 0. On failure it writes a denial and
  * closes, and one stderr line names the peer and the check that
@@ -33,7 +43,12 @@
  * ruleset_name in --config. A missing key is refused.
  * ruleset5 offers W, A, S, and D when the published affordance
  * set contains that id. A command with one of those ids is queued on that
- * connection's session. actor_id is the authenticated account.
+ * connection's session. A player command is stamped with the session
+ * account. A registered caste keeps the command's unit actor id when
+ * that id was admitted. A memory agent keeps the session account.
+ * A capability frame carries no actor. A registered caste stamps
+ * the earliest admitted unit actor, and an empty roster is refused.
+ * A player capability keeps the session account.
  * This process waits until the simulation applies that slot, then
  * sends a new snapshot and the same actions. ruleset5 sends a
  * RESULT frame for each applied action of this account, and the
@@ -72,6 +87,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <mysql.h>
 #include <openssl/sha.h>
@@ -123,7 +139,8 @@ enum {
 	JOB_DENIAL = 2,
 	JOB_DISC = 3,
 	JOB_TOUCH = 4,
-	JOB_DISC_KEEP = 5
+	JOB_DISC_KEEP = 5,
+	JOB_CASTE = 6
 };
 
 /* Why a live socket ended. The idle thread writes IDLE or EXPIRY
@@ -163,6 +180,17 @@ struct conn_slot {
 	uint64_t deadline;
 	uint8_t roster_n;
 	struct comm_member roster[COMM_ROSTER_CAP];
+	/* Phase 3. roster[] stays unused. Admitted units are the
+	 * object ids this socket has been told about.
+	 */
+	uint32_t caste_id;
+	int registered;
+	uint64_t owner_account;
+	uint16_t admitted_n;
+	struct {
+		uint64_t object_id;
+		uint64_t actor_id;
+	} admitted[PROTO_MAP5_OBJECT_CAP];
 };
 
 struct job_result {
@@ -1276,6 +1304,73 @@ static const char *disconnect_kind(int reason)
 	}
 }
 
+/* 0 the caste belongs to this agent and a worker slot holds it.
+ * 1 no such row. -1 a database error. The caller closes the socket
+ * and does not delete the caste row.
+ */
+static int match_caste(MYSQL *db, uint64_t agent_id, uint32_t caste_id)
+{
+	MYSQL_STMT *st;
+	char sql[512];
+	MYSQL_BIND in[2];
+	MYSQL_BIND out;
+	uint64_t caste;
+	uint64_t agent;
+	uint64_t got = 0;
+	char got_null = 0;
+	int fetch;
+	int n;
+
+	caste = caste_id;
+	agent = agent_id;
+	n = snprintf(sql, sizeof sql,
+		"SELECT c.agent_id FROM `%s`.caste c "
+		"WHERE c.id = ? AND c.agent_id = ? AND EXISTS ("
+		"SELECT 1 FROM `%s`.worker_slot w "
+		"WHERE w.caste_id = c.id AND w.script IS NOT NULL)",
+		game_database, game_database);
+	if (n < 0 || (size_t)n >= sizeof sql)
+		return -1;
+	st = mysql_stmt_init(db);
+	if (st == NULL)
+		return -1;
+	if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0) {
+		note("caste: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	memset(in, 0, sizeof in);
+	in[0].buffer_type = MYSQL_TYPE_LONGLONG;
+	in[0].buffer = &caste;
+	in[0].is_unsigned = 1;
+	in[1].buffer_type = MYSQL_TYPE_LONGLONG;
+	in[1].buffer = &agent;
+	in[1].is_unsigned = 1;
+	memset(&out, 0, sizeof out);
+	out.buffer_type = MYSQL_TYPE_LONGLONG;
+	out.buffer = &got;
+	out.is_unsigned = 1;
+	out.is_null = &got_null;
+	if (mysql_stmt_bind_param(st, in) != 0 || mysql_stmt_bind_result(st, &out) != 0 ||
+	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
+		note("caste: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	fetch = mysql_stmt_fetch(st);
+	if (fetch == 1) {
+		note("caste: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return -1;
+	}
+	mysql_stmt_close(st);
+	if (fetch == MYSQL_NO_DATA || got_null || got != agent_id)
+		return 1;
+	if (fetch != 0)
+		return -1;
+	return 0;
+}
+
 static int run_job(MYSQL **db, int kind, const char *hash, uint64_t user, int reason,
 		   struct job_result *result)
 {
@@ -1283,7 +1378,7 @@ static int run_job(MYSQL **db, int kind, const char *hash, uint64_t user, int re
 	if (db_live(db) != 0) {
 		if (kind == JOB_TOUCH)
 			note("expiry was not refreshed\n");
-		else if (kind == JOB_AUTH)
+		else if (kind == JOB_AUTH || kind == JOB_CASTE)
 			result->reason = "database down";
 		else if (kind == JOB_DISC || kind == JOB_DISC_KEEP)
 			note("disconnection was not logged\n");
@@ -1319,6 +1414,17 @@ static int run_job(MYSQL **db, int kind, const char *hash, uint64_t user, int re
 	if (kind == JOB_TOUCH) {
 		if (touch_active(*db, user) != 0)
 			note("expiry was not refreshed\n");
+		return 0;
+	}
+	if (kind == JOB_CASTE) {
+		int rc = match_caste(*db, user, (uint32_t)reason);
+
+		if (rc == 0)
+			result->accept = 1;
+		else if (rc < 0)
+			result->reason = "database down";
+		else
+			result->reason = "caste";
 		return 0;
 	}
 	if (reason == PROTO_LOGIN_AGENT) {
@@ -1516,8 +1622,201 @@ static int map_image_ok(const struct proto_map_chunk *chunk, size_t image_n,
 	return image_n == proto_map5_image_bytes(chunk->cell_count);
 }
 
-/* RESULT frames for this account. Other actors stay on their own sockets. */
-static int send_ruleset5_results(int fd, const unsigned char *image,
+/* The connection thread owns admitted[]. Another thread reads
+ * caste_id and owner_account only while holding conn_mu.
+ */
+static int admitted_actor(int slot, uint64_t actor_id)
+{
+	uint16_t i;
+
+	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP || actor_id == 0)
+		return 0;
+	for (i = 0; i < conns[slot].admitted_n; i++) {
+		if (conns[slot].admitted[i].actor_id == actor_id)
+			return 1;
+	}
+	return 0;
+}
+
+/* Caller holds conn_mu. A caste id of 0 is not exclusive. */
+static int caste_held(uint32_t caste_id)
+{
+	uint32_t i;
+
+	if (caste_id == 0)
+		return 0;
+	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+		if (conns[i].on && conns[i].registered && conns[i].caste_id == caste_id)
+			return 1;
+	}
+	return 0;
+}
+
+/* 1 and *owner when a live registered socket holds this caste. */
+static int caste_owner(uint32_t caste_id, uint64_t *owner)
+{
+	uint32_t i;
+	int found = 0;
+
+	if (caste_id == 0 || owner == NULL)
+		return 0;
+	pthread_mutex_lock(&conn_mu);
+	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+		if (!conns[i].on || !conns[i].registered || conns[i].caste_id != caste_id)
+			continue;
+		*owner = conns[i].owner_account;
+		found = 1;
+		break;
+	}
+	pthread_mutex_unlock(&conn_mu);
+	return found;
+}
+
+/* 0 stored. -1 this non-zero caste is already on another socket. */
+static int store_registration(int slot, uint32_t caste_id, uint64_t account)
+{
+	int rc = -1;
+
+	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return -1;
+	pthread_mutex_lock(&conn_mu);
+	if (conns[slot].on && (caste_id == 0 || !caste_held(caste_id))) {
+		conns[slot].caste_id = caste_id;
+		conns[slot].registered = 1;
+		conns[slot].owner_account = account;
+		conns[slot].admitted_n = 0;
+		rc = 0;
+	}
+	pthread_mutex_unlock(&conn_mu);
+	return rc;
+}
+
+/* After HELLO, before the first observation. Agents only.
+ * caste_id 0 skips SQL. A failure does not delete the caste row.
+ */
+static int read_registration(int fd, int slot, uint64_t account)
+{
+	struct proto_frame frame;
+	struct proto_view_caste body;
+	struct timeval tv;
+	struct timeval zero;
+	int rd;
+	uint32_t caste_id;
+
+	tv.tv_sec = 5;
+	tv.tv_usec = 0;
+	zero.tv_sec = 0;
+	zero.tv_usec = 0;
+	if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0)
+		return -1;
+	memset(&frame, 0, sizeof frame);
+	memset(&body, 0, sizeof body);
+	rd = read_full(fd, &frame, sizeof frame);
+	if (rd != 0 ||
+	    frame.magic != PROTO_VIEW_MAGIC ||
+	    frame.version != (uint16_t)PROTO_LAYOUT_VERSION ||
+	    frame.type != (uint16_t)PROTO_VIEW_CASTE ||
+	    frame.reserved != 0 ||
+	    frame.nbytes != (uint32_t)sizeof body ||
+	    read_full(fd, &body, sizeof body) != 0 ||
+	    body.reserved != 0) {
+		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zero, sizeof zero);
+		return -1;
+	}
+	if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zero, sizeof zero) != 0)
+		return -1;
+	caste_id = body.caste_id;
+	if (caste_id != 0) {
+		struct job_result checked;
+		uint64_t agent_id;
+
+		if (caste_id > (uint32_t)INT32_MAX || account < PROTO_AGENT_ACTOR_BASE)
+			return -1;
+		agent_id = account - PROTO_AGENT_ACTOR_BASE;
+		memset(&checked, 0, sizeof checked);
+		submit_job(JOB_CASTE, NULL, agent_id, (int)caste_id, &checked);
+		if (!checked.accept)
+			return -1;
+	}
+	return store_registration(slot, caste_id, account);
+}
+
+static int send_roster(int fd, uint32_t op, uint64_t actor_id, uint64_t object_id)
+{
+	struct proto_view_roster body;
+
+	memset(&body, 0, sizeof body);
+	body.op = op;
+	body.actor_id = actor_id;
+	body.object_id = object_id;
+	return send_view(fd, (uint16_t)PROTO_VIEW_ROSTER, &body, (uint32_t)sizeof body);
+}
+
+/* Births for this caste that are not yet admitted, then deaths for
+ * admitted objects missing from this image. The view follows.
+ */
+static int emit_roster(int fd, int slot, const struct proto_map_object *objects, uint32_t count)
+{
+	struct conn_slot *c;
+	uint8_t live[PROTO_MAP5_OBJECT_CAP];
+	uint16_t n;
+	uint16_t i;
+	uint32_t o;
+
+	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return 0;
+	c = &conns[slot];
+	if (!c->on || !c->agent || !c->registered || c->caste_id == 0)
+		return 0;
+	if (count > PROTO_MAP5_OBJECT_CAP)
+		return -1;
+	memset(live, 0, sizeof live);
+	for (o = 0; o < count; o++) {
+		const struct proto_map_object *obj = &objects[o];
+		int have = 0;
+
+		if (obj->caste_id != c->caste_id || obj->object_id == 0 || obj->actor_id == 0)
+			continue;
+		for (i = 0; i < c->admitted_n; i++) {
+			if (c->admitted[i].object_id != obj->object_id)
+				continue;
+			c->admitted[i].actor_id = obj->actor_id;
+			live[i] = 1;
+			have = 1;
+			break;
+		}
+		if (have)
+			continue;
+		if (c->admitted_n >= PROTO_MAP5_OBJECT_CAP)
+			continue;
+		if (send_roster(fd, PROTO_ROSTER_BIRTH, obj->actor_id, obj->object_id) != 0)
+			return -1;
+		c->admitted[c->admitted_n].object_id = obj->object_id;
+		c->admitted[c->admitted_n].actor_id = obj->actor_id;
+		live[c->admitted_n] = 1;
+		c->admitted_n++;
+	}
+	n = 0;
+	for (i = 0; i < c->admitted_n; i++) {
+		if (live[i]) {
+			if (n != i)
+				c->admitted[n] = c->admitted[i];
+			n++;
+			continue;
+		}
+		if (send_roster(fd, PROTO_ROSTER_DEATH, c->admitted[i].actor_id,
+				c->admitted[i].object_id) != 0)
+			return -1;
+	}
+	c->admitted_n = n;
+	return 0;
+}
+
+/* RESULT frames for this observer. A unit result goes only to the
+ * socket that admitted that actor. A player result stays on the
+ * account.
+ */
+static int send_ruleset5_results(int fd, int slot, const unsigned char *image,
 				 const struct proto_map_chunk *chunk, uint64_t observer)
 {
 	const struct proto_map5_tail *tail;
@@ -1535,7 +1834,10 @@ static int send_ruleset5_results(int fd, const unsigned char *image,
 	for (i = 0; i < tail->result_count; i++) {
 		struct proto_view_result body;
 
-		if (results[i].actor_id != observer)
+		if (results[i].actor_id >= PROTO_UNIT_ACTOR_BASE) {
+			if (!admitted_actor(slot, results[i].actor_id))
+				continue;
+		} else if (results[i].actor_id != observer)
 			continue;
 		memset(&body, 0, sizeof body);
 		body.seq = results[i].seq;
@@ -1630,8 +1932,8 @@ static int send_name_table(int fd, const unsigned char *image,
  * those records. This daemon does not decide which of the
  * remaining targets are legal.
  */
-static int send_affords(int fd, const unsigned char *image, const struct proto_map_chunk *chunk,
-			uint64_t observer)
+static int send_affords(int fd, int slot, const unsigned char *image,
+			const struct proto_map_chunk *chunk, uint64_t observer)
 {
 	const struct proto_map5_tail *tail;
 	const struct proto_map5_pub *pubs;
@@ -1666,7 +1968,10 @@ static int send_affords(int fd, const unsigned char *image, const struct proto_m
 
 			if (act->target_count > PROTO_MAP5_AFFORD_TARGETS)
 				return -1;
-			if (actor->actor_id != observer &&
+			if (actor->actor_id >= PROTO_UNIT_ACTOR_BASE) {
+				if (!admitted_actor(slot, actor->actor_id))
+					continue;
+			} else if (actor->actor_id != observer &&
 			    (act->action_id == (uint16_t)PROTO_ACTION_DEPOSIT ||
 			     act->action_id == (uint16_t)PROTO_ACTION_KICK ||
 			     act->action_id == (uint16_t)PROTO_ACTION_DESTROY ||
@@ -1723,8 +2028,8 @@ static int send_affords(int fd, const unsigned char *image, const struct proto_m
 /* This observer's pack. Count 0 is the 16-byte header and no items.
  * Another account's pack is not written.
  */
-static int send_cargo(int fd, const unsigned char *image, const struct proto_map_chunk *chunk,
-		      uint64_t observer)
+static int send_cargo(int fd, int slot, const unsigned char *image,
+		      const struct proto_map_chunk *chunk, uint64_t observer)
 {
 	const struct proto_map5_tail *tail;
 	const struct proto_map5_pub *pubs;
@@ -1733,7 +2038,13 @@ static int send_cargo(int fd, const unsigned char *image, const struct proto_map
 	const struct proto_map5_cargos *cargos;
 	const struct proto_map5_cargo_pack *pack = NULL;
 	struct proto_view_cargo hdr;
+	uint64_t cargo_id = observer;
 	uint32_t i;
+
+	if (slot >= 0 && (uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP &&
+	    conns[slot].agent && conns[slot].registered && conns[slot].caste_id >= 1 &&
+	    conns[slot].admitted_n > 0)
+		cargo_id = conns[slot].admitted[0].actor_id;
 
 	if (chunk->magic != PROTO_MAP5_MAGIC)
 		return -1;
@@ -1756,11 +2067,11 @@ static int send_cargo(int fd, const unsigned char *image, const struct proto_map
 			if (one->items[k].name_len > PROTO_MAP5_NAME_MAX)
 				return -1;
 		}
-		if (pack == NULL && one->account_id == observer)
+		if (pack == NULL && one->account_id == cargo_id)
 			pack = one;
 	}
 	memset(&hdr, 0, sizeof hdr);
-	hdr.account_id = observer;
+	hdr.account_id = cargo_id;
 	hdr.cap = PROTO_MAP5_CARGO_CAP;
 	if (pack != NULL) {
 		hdr.count = pack->count;
@@ -1795,7 +2106,7 @@ static int send_cargo(int fd, const unsigned char *image, const struct proto_map
 	return 0;
 }
 
-static int send_observation(int fd, uint64_t observer, uint64_t *sent_gen, int *have_base)
+static int send_observation(int fd, int slot, uint64_t observer, uint64_t *sent_gen, int *have_base)
 {
 	struct proto_view_snapshot snap;
 	struct proto_view_actions actions;
@@ -1806,6 +2117,7 @@ static int send_observation(int fd, uint64_t observer, uint64_t *sent_gen, int *
 	size_t need;
 	size_t tail;
 	uint64_t generation = 0;
+	uint64_t legal = observer;
 	int stable = 0;
 
 	memset(&snap, 0, sizeof snap);
@@ -1868,6 +2180,14 @@ static int send_observation(int fd, uint64_t observer, uint64_t *sent_gen, int *
 			}
 		}
 	}
+	if (emit_roster(fd, slot, objects, chunk.object_count) != 0) {
+		free(image);
+		return -1;
+	}
+	if (slot >= 0 && (uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP &&
+	    conns[slot].registered && conns[slot].caste_id >= 1 &&
+	    conns[slot].admitted_n > 0)
+		legal = conns[slot].admitted[0].actor_id;
 	/* have_base NULL keeps every observation a full snapshot.
 	 * A pointer sends a delta, once a base is held, when the
 	 * publish block says so. The op bytes are not interpreted.
@@ -1897,7 +2217,7 @@ static int send_observation(int fd, uint64_t observer, uint64_t *sent_gen, int *
 			frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
 			frame.type = (uint16_t)PROTO_VIEW_DELTA;
 			frame.nbytes = (uint32_t)sizeof delta + block->op_bytes;
-			if (send_ruleset5_results(fd, image, &chunk, observer) != 0 ||
+			if (send_ruleset5_results(fd, slot, image, &chunk, observer) != 0 ||
 			    write_full(fd, &frame, sizeof frame) != 0 ||
 			    write_full(fd, &delta, sizeof delta) != 0 ||
 			    (block->op_bytes != 0 &&
@@ -1914,16 +2234,16 @@ static int send_observation(int fd, uint64_t observer, uint64_t *sent_gen, int *
 			return -1;
 		}
 	}
-	if (send_ruleset5_results(fd, image, &chunk, observer) != 0 ||
+	if (send_ruleset5_results(fd, slot, image, &chunk, observer) != 0 ||
 	    send_view(fd, PROTO_VIEW_SNAPSHOT, &snap, (uint32_t)sizeof snap) != 0 ||
 	    (chunk.cell_count != 0 &&
 	     write_full(fd, cells, (size_t)chunk.cell_count * sizeof *cells) != 0) ||
 	    (chunk.object_count != 0 &&
 	     write_full(fd, objects, (size_t)chunk.object_count * sizeof *objects) != 0) ||
 	    (snap.ruleset_id == 5u && send_name_table(fd, image, &chunk) != 0) ||
-	    (snap.ruleset_id == 5u && send_affords(fd, image, &chunk, observer) != 0) ||
-	    (snap.ruleset_id == 5u && send_cargo(fd, image, &chunk, observer) != 0) ||
-	    send_actions(fd, (const struct proto_map_chunk *)image, observer) != 0) {
+	    (snap.ruleset_id == 5u && send_affords(fd, slot, image, &chunk, observer) != 0) ||
+	    (snap.ruleset_id == 5u && send_cargo(fd, slot, image, &chunk, observer) != 0) ||
+	    send_actions(fd, (const struct proto_map_chunk *)image, legal) != 0) {
 		free(image);
 		return -1;
 	}
@@ -2016,8 +2336,11 @@ static int send_reject(int fd, uint16_t reason, uint32_t action_id,
 
 /* 0 queued. 1 the queue is full and dropped was incremented. -1 the
  * lock could not be taken. The caller sends no success record.
- * actor_id on the slot is the authenticated account. The client's
- * value is not kept. Session mutex and work_mu are not held together.
+ * actor_id is the authenticated account, except an admitted unit
+ * command and a caste capability, which use that unit actor id.
+ * reserved1 stays 0 except
+ * SPAWNUNIT, which carries the owner agent account. Session mutex
+ * and work_mu are not held together.
  */
 static int enqueue_command(uint32_t session_index, const struct proto_action *in,
 			   uint64_t actor_id, const struct proto_enter *enter,
@@ -2028,14 +2351,19 @@ static int enqueue_command(uint32_t session_index, const struct proto_action *in
 	struct proto_action slot;
 	uint32_t used;
 	uint32_t seq;
+	uint32_t spawn_owner = 0;
 
 	if (control_region == NULL || session_index >= PROTO_CONTROL_REGION_SESSION_CAP)
 		return -1;
 	session = &control_region->session[session_index];
 	queue = &session->queue;
+	if (in->action_id == (uint16_t)PROTO_ACTION_SPAWNUNIT)
+		spawn_owner = in->reserved1;
 	slot = *in;
 	slot.actor_id = actor_id;
 	slot.reserved1 = 0;
+	if (slot.action_id == (uint16_t)PROTO_ACTION_SPAWNUNIT)
+		slot.reserved1 = spawn_owner;
 	if (pthread_mutex_lock(&session->mu) != 0)
 		return -1;
 	used = queue->write_index - queue->read_index;
@@ -2416,6 +2744,21 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 		}
 		memset(&marker, 0, sizeof marker);
 		marker.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
+		/* The form names no actor. The one mind is the earliest
+		 * admitted unit. A player socket keeps the session account.
+		 */
+		if ((uint32_t)session < PROTO_CONTROL_REGION_SESSION_CAP &&
+		    conns[session].agent && conns[session].registered &&
+		    conns[session].caste_id >= 1) {
+			if (conns[session].admitted_n == 0 ||
+			    conns[session].admitted[0].actor_id == 0) {
+				if (send_reject(fd, PROTO_VIEW_REJECT_NOT_ALLOWED, marker.action_id,
+						&marker) != 0)
+					return -1;
+				return TAKE_REFUSED;
+			}
+			actor = conns[session].admitted[0].actor_id;
+		}
 		queued = enqueue_command(session, &marker, actor, NULL, text, frame.nbytes,
 					 seq_out);
 		if (queued == 1) {
@@ -2440,13 +2783,39 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 	memset(cmd.action.resume_token + cmd.action.token_len, 0,
 	       (size_t)PROTO_RESUME_TOKEN_MAX - cmd.action.token_len);
 	cmd.action.reserved1 = 0;
-	if (!action_is_legal(actor, cmd.action.action_id)) {
+	if (cmd.action.action_id == (uint16_t)PROTO_ACTION_SPAWNUNIT) {
+		uint64_t owner = 0;
+		uint64_t caste = cmd.action.target_id;
+
+		if (!sender_is_master((int)session) || caste == 0 || caste > (uint64_t)INT32_MAX ||
+		    !caste_owner((uint32_t)caste, &owner) ||
+		    owner < PROTO_AGENT_ACTOR_BASE || owner >= PROTO_PLAYER_OBJECT_BASE) {
+			if (send_reject(fd, PROTO_VIEW_REJECT_NOT_ALLOWED, cmd.action.action_id,
+					&cmd.action) != 0)
+				return -1;
+			return TAKE_REFUSED;
+		}
+		cmd.action.reserved1 = (uint32_t)owner;
+		queued = enqueue_command(session, &cmd.action, actor, NULL, NULL, 0, seq_out);
+	} else if ((uint32_t)session < PROTO_CONTROL_REGION_SESSION_CAP &&
+		   conns[session].agent && conns[session].registered &&
+		   conns[session].caste_id >= 1) {
+		if (!admitted_actor((int)session, cmd.action.actor_id) ||
+		    !action_is_legal(cmd.action.actor_id, cmd.action.action_id)) {
+			if (send_reject(fd, PROTO_VIEW_REJECT_NOT_ALLOWED, cmd.action.action_id,
+					&cmd.action) != 0)
+				return -1;
+			return TAKE_REFUSED;
+		}
+		queued = enqueue_command(session, &cmd.action, cmd.action.actor_id, NULL, NULL, 0,
+					 seq_out);
+	} else if (!action_is_legal(actor, cmd.action.action_id)) {
 		if (send_reject(fd, PROTO_VIEW_REJECT_NOT_ALLOWED, cmd.action.action_id,
 				&cmd.action) != 0)
 			return -1;
 		return TAKE_REFUSED;
-	}
-	queued = enqueue_command(session, &cmd.action, actor, NULL, NULL, 0, seq_out);
+	} else
+		queued = enqueue_command(session, &cmd.action, actor, NULL, NULL, 0, seq_out);
 	if (queued == 1) {
 		send_reject(fd, PROTO_VIEW_REJECT_QUEUE_FULL, cmd.action.action_id, &cmd.action);
 		return -1;
@@ -2548,6 +2917,10 @@ static int claim_slot(int fd, const struct job_result *result)
 		conns[i].deadline = result->expires_unix;
 		conns[i].roster_n = 0;
 		memset(conns[i].roster, 0, sizeof conns[i].roster);
+		conns[i].caste_id = 0;
+		conns[i].registered = 0;
+		conns[i].owner_account = 0;
+		conns[i].admitted_n = 0;
 		if (result->roster_n > 0 && result->roster_n <= COMM_ROSTER_CAP) {
 			conns[i].roster_n = result->roster_n;
 			memcpy(conns[i].roster, result->roster,
@@ -2581,6 +2954,10 @@ static void release_slot(int slot)
 		conns[slot].deadline = 0;
 		conns[slot].roster_n = 0;
 		memset(conns[slot].roster, 0, sizeof conns[slot].roster);
+		conns[slot].caste_id = 0;
+		conns[slot].registered = 0;
+		conns[slot].owner_account = 0;
+		conns[slot].admitted_n = 0;
 	}
 	pthread_mutex_unlock(&conn_mu);
 }
@@ -2709,7 +3086,7 @@ static uint64_t map_generation(void)
 	return 0;
 }
 
-static int watch_generation(int fd, uint64_t observer, uint64_t *sent_gen, int *have_base)
+static int watch_generation(int fd, int slot, uint64_t observer, uint64_t *sent_gen, int *have_base)
 {
 	uint64_t now;
 	uint64_t got = 0;
@@ -2719,7 +3096,7 @@ static int watch_generation(int fd, uint64_t observer, uint64_t *sent_gen, int *
 	now = map_generation();
 	if (now == *sent_gen)
 		return 0;
-	if (send_observation(fd, observer, &got, have_base) != 0)
+	if (send_observation(fd, slot, observer, &got, have_base) != 0)
 		return -1;
 	*sent_gen = got;
 	return 0;
@@ -2954,8 +3331,16 @@ static void handle_client(int fd)
 				goto out;
 			}
 		}
-		if (send_hello(fd, &result) != 0 ||
-		    send_observation(fd, result.account_id, &sent_gen, view_base) != 0) {
+		if (send_hello(fd, &result) != 0) {
+			note_disc(slot, COMM_DISC_ERROR);
+			goto out;
+		}
+		if (result.agent && read_registration(fd, slot, result.account_id) != 0) {
+			note_refused(fd, "caste", result.account_id);
+			note_disc(slot, COMM_DISC_ERROR);
+			goto out;
+		}
+		if (send_observation(fd, slot, result.account_id, &sent_gen, view_base) != 0) {
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
@@ -2991,7 +3376,7 @@ static void handle_client(int fd)
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
 			}
-			if (watch_generation(fd, result.account_id, &sent_gen, view_base) != 0) {
+			if (watch_generation(fd, slot, result.account_id, &sent_gen, view_base) != 0) {
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
 			}
@@ -3033,14 +3418,23 @@ static void handle_client(int fd)
 			if (taken == TAKE_REFUSED)
 				continue;
 			if (wait_applied((uint32_t)slot, seq) != 0 ||
-			    send_observation(fd, result.account_id, &sent_gen, view_base) != 0) {
+			    send_observation(fd, slot, result.account_id, &sent_gen, view_base) != 0) {
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
 			}
 			close_removed(slot, seq, result.account_id);
 		}
 	} else {
-		if (send_hello(fd, &result) != 0 || send_observation(fd, 0, NULL, NULL) != 0) {
+		if (send_hello(fd, &result) != 0) {
+			note_disc(slot, COMM_DISC_ERROR);
+			goto out;
+		}
+		if (result.agent && read_registration(fd, slot, result.account_id) != 0) {
+			note_refused(fd, "caste", result.account_id);
+			note_disc(slot, COMM_DISC_ERROR);
+			goto out;
+		}
+		if (send_observation(fd, slot, 0, NULL, NULL) != 0) {
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
