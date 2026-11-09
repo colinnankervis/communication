@@ -64,8 +64,8 @@ Login
 -----
 
 A client connects and presents the raw key as the login frame in the
-protocol repository. Type 1 is a player. Type 2 is an agent. Type 3
-is a family. This
+protocol repository. Type 1 is a player. Type 2 is a script login.
+`PROTO_LOGIN_AGENT_FAMILY` is deleted. A type 3 frame is refused. This
 daemon hashes the 32 raw key bytes with SHA-256 and compares the
 64 lowercase hex characters in a length-safe way. It is not
 `password_hash`. A player login finds the unexpired row in this
@@ -76,7 +76,8 @@ Before the connection row, it reads `player_profile` for that
 user. A missing row is a successful login with an empty HELLO name
 and an empty spawn string. A database error on that read is a
 denial and does not write the connection. On success it logs the
-connection with `user_id` set and `agent_id` and `family_id` null.
+connection with `user_id` set and `agent_id` null. There is no
+`family_id`.
 One account has one live socket. A second login
 for that account is closed and logged as disconnect_second_login.
 The display name is copied only when it is a letter followed by
@@ -96,24 +97,22 @@ set to the table id. The session account id is
 `PROTO_ACCOUNT_AGENT`. `expires_unix` is 0. An id of 0 or an id
 at or above the base is a denial. The
 slot records an agent flag, so player 1 and agent 1 can both be
-online. A second login for that agent is
-disconnect_second_login and does not delete the agent row.
+online. A second socket of that agent key is accepted. It does
+not delete the agent row. Sockets of one key share the account
+`PROTO_AGENT_ACTOR_BASE` plus `agent.id`. `close_account` still
+shuts only the first matching `user_id`.
 A second player login likewise leaves the active-player row in
 place, and the first socket stays up.
 
-A family login looks up the same hash in this game's `family`
-table. It skips expiry. The wire account id is
-`PROTO_FAMILY_ACTOR_BASE` plus the family table id, and the HELLO
-kind is `PROTO_ACCOUNT_FAMILY`. `expires_unix` is 0. An id of 0
-is an unknown key. An id whose sum would reach the agent band is
-a denial logged with `family_id`. The HELLO name is `family_name`.
-The spawn string is `family.spawn_location`. The logging thread
-does not load a roster. A type 2 or type 3 login does not `ENTER`.
-A second type-3 login of the same family is accepted and does not
-delete the family row. The post-login caste-id registration width
-stays TBD.
-The slot records a family flag beside the agent flag, so the
-three kinds do not share a slot. The table
+There is no `family` table. HELLO kind for a script login is
+`PROTO_ACCOUNT_AGENT`. `PROTO_ACCOUNT_FAMILY` is deleted. Nothing
+issues `1<<30` plus an id. `expires_unix` is 0. The HELLO name is
+the agent display name. The logging thread does not load a roster.
+A type 2 login does not `ENTER`. Script login does not `ENTER`
+and does not write `proto_comp_identity.family_id`. Nothing in
+this cut spawns a body. This cut does not send `caste.id` after
+`LGN1`. Frame widths stay TBD.
+The table
 holds `PROTO_CONTROL_REGION_SESSION_CAP` (64) connections. A
 further TCP connection is accepted and closed before the login
 frame is read.
@@ -122,21 +121,22 @@ A refused connection is one line on stderr, written before the
 socket is closed. The line names the peer, from getpeername, and
 the check that failed: timeout, short read, bad magic, bad
 version, bad type, bad size, bad reserved, unknown key, expired,
-non-expiring, not a member, agent id, family id, database down, already
+non-expiring, not a member, agent id, database down, already
 connected, or server full. The account id is included when the
-key had already matched. An unknown agent or family key has no account id.
+key had already matched. An unknown agent key has no account id.
 A bad frame has no account id. A server-full close before
 the login is read has none either. The key and the hash stay off
 the line. A quit, an idle close, an expiry close, and a kick stay
 in the communication log.
 
-A free slot claims that session index. With a published map the
-daemon queues ENTER for the authenticated account and waits until
+A free slot claims that session index. A player login, with a
+published map, queues ENTER for that account and waits until
 the simulation has applied it. Under the session mutex, and before
 the slot and `write_index` advance, it writes one `proto_enter`
 on that session. The annex carries the spawn string, the identity
-kind (player, agent, or family), `family_id` for a family login,
-and the wire actor id. Caste length and singleton stay 0. A later
+kind (player, agent, or family), and the wire actor id. Caste
+length and singleton stay 0. Script login does not `ENTER` and
+does not write `family_id`. A later
 command on that session does not rewrite the annex. It then speaks
 first, with a view HELLO, one snapshot, and one actions message.
 HELLO is 104 bytes. `name_len` is 0 through 32. The counted bytes
@@ -221,7 +221,7 @@ communication-log row. For a player, the logging thread sets that user's
 `active_player.expires_at` to `COMM_IDLE_SEC` (10 minutes) from now.
 The same write is done when the player login is accepted, so HELLO
 reports that window. The connection's in-memory deadline moves by
-the same amount on a heartbeat. An agent or family heartbeat refreshes the
+the same amount on a heartbeat. An agent heartbeat refreshes the
 idle clock only. It does not write `active_player`, and the
 deadline stays 0. A command is also activity, and it does not
 change that expiry. The client sequence is 0. This daemon assigns
@@ -242,34 +242,31 @@ On disconnect the daemon queues LEAVE, waits until it is applied,
 then logs the disconnect reason. A player row deletes that user's
 `active_player` row. An agent row logs `agent_id` as the table id
 (the wire account id minus `PROTO_AGENT_ACTOR_BASE`) and does not
-delete the agent row or an `active_player` row. A family row logs
-`family_id` as the table id (the wire account id minus
-`PROTO_FAMILY_ACTOR_BASE`) and does not delete the family row.
+delete the agent row or an `active_player` row. There is no
+`family_id` on the log.
 `PROTO_RESULT_RELEASED` is not a socket close and does not delete
 a row. The view result is still sent to the matching observer.
 An idle thread
 wakes about once a second and walks the connection table. If no
 frame has arrived for 10 minutes, or wall time has passed a
 deadline that is greater than 0, the thread shuts that socket
-down. An agent or family deadline stays 0, so only the 10-minute silence
+down. An agent deadline stays 0, so only the 10-minute silence
 closes it. The thread does not close the fd. The read ends on
 that shutdown the same way it ends when the client closes. A
 player login still checks expiry only when the key is presented.
 The HELLO already sent is not replaced. On failure it logs the
 denial and closes the connection. There is no error body. A
-denial before a match stores no user id, no agent id, no family id,
-no key, and no hash.
+denial before a match stores no user id, no agent id,
+no key, and no hash. There is no `family_id`.
 
 An AI agent worker is a client of this process. It is not a child
 of this process. The plane host is a child of the master, and it
 does not map this memory. The worker's login type is
-`PROTO_LOGIN_AGENT`. A family client uses
-`PROTO_LOGIN_AGENT_FAMILY`. After HELLO it speaks the ordinary view
-frames. Today one family account has one socket, and a second
-login of that family is refused above. The decided rule is one
-socket per loaded caste, many of them sharing a family key, with
-that caste's units multiplexed on its own socket. Login does not
-create those units.
+`PROTO_LOGIN_AGENT` (2). A type 3 frame is refused. After HELLO it speaks the ordinary view
+frames. One agent key has one socket per loaded caste. Those
+sockets share the agent account, and that caste's units are
+multiplexed on its own socket. Login does not
+create those units. This cut does not send `caste.id` after `LGN1`.
 
 Each connection thread owns its socket. It hands plain records to
 the logging thread and waits its turn there. It does not hold the
@@ -294,25 +291,24 @@ simulation log and not the operator audit. This thread is the only
 one in this process that holds the database connection.
 
 On a player heartbeat it updates `active_player.expires_at`. An
-agent or family heartbeat does not. After a player disconnect is logged for
+agent heartbeat does not. After a player disconnect is logged for
 a connection that held a slot, it deletes that user's
-`active_player` row. An agent disconnect does not. A family
-disconnect does not. A second login
+`active_player` row. An agent disconnect does not. A second player login
 that was refused is logged as disconnect_second_login and does
 not delete the row. A connection closed because the server is
 full keeps the older kind disconnection.
 SIGTERM, SIGHUP, and SIGINT are how stop and restart end this
 process. The logging thread then deletes every `active_player` row
-and the process exits. It does not delete `agent` or `family` rows. The same
+and the process exits. It does not delete `agent` rows. There is no `family` table. The same
 delete runs once when that thread starts, before accept, so a
 player row left behind by a killed process is removed on the next
 start or restart.
 Those statements need UPDATE and DELETE on `active_player`, beside
 the SELECT it uses to match a player key, and SELECT on `agent`,
-`player_profile`, `agent_profile`, `family` (including
-`key_hash`). It does not read `family_actor`.
-It can read membership and insert its log, including `agent_id`
-and `family_id`.
+`player_profile`, and `agent_profile`. It does not read a `family`
+table or `family_actor`. There is neither table.
+It can read membership and insert its log, including `agent_id`.
+There is no `family_id`.
 It cannot create a database or advance the catalog. MySQL runs on
 this logging thread at login, on a heartbeat refresh, and on
 disconnect. The connection thread does not hold a database handle.
