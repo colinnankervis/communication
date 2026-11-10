@@ -1874,6 +1874,29 @@ static int send_ruleset5_results(int fd, int slot, const unsigned char *image,
 				n = (uint16_t)PROTO_RESUME_TOKEN_MAX;
 			memcpy(body.resume_token, results[i].resume_token, n);
 		}
+		if (results[i].action_id == (uint16_t)PROTO_ACTION_SCAN &&
+		    slot >= 0 && (uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP &&
+		    control_region != NULL) {
+			struct proto_control_session *session = &control_region->session[slot];
+			struct proto_scan_text scan;
+			int send_text = 0;
+
+			if (pthread_mutex_lock(&session->mu) == 0) {
+				scan = session->scan;
+				pthread_mutex_unlock(&session->mu);
+				if (scan.seq == results[i].seq && scan.reserved == 0 &&
+				    scan.nbytes >= 1u && scan.nbytes <= PROTO_SCAN_MAX)
+					send_text = 1;
+			}
+			if (send_text &&
+			    send_view(fd, (uint16_t)PROTO_VIEW_TEXT, &scan, (uint32_t)sizeof scan) != 0)
+				return -1;
+			if (send_text && pthread_mutex_lock(&session->mu) == 0) {
+				if (session->scan.seq == scan.seq)
+					session->scan.nbytes = 0;
+				pthread_mutex_unlock(&session->mu);
+			}
+		}
 		if (send_view(fd, PROTO_VIEW_RESULT, &body, (uint32_t)sizeof body) != 0)
 			return -1;
 	}
@@ -1975,6 +1998,7 @@ static int send_affords(int fd, int slot, const unsigned char *image,
 			    (act->action_id == (uint16_t)PROTO_ACTION_DEPOSIT ||
 			     act->action_id == (uint16_t)PROTO_ACTION_KICK ||
 			     act->action_id == (uint16_t)PROTO_ACTION_DESTROY ||
+			     act->action_id == (uint16_t)PROTO_ACTION_SCAN ||
 			     act->action_id == (uint16_t)PROTO_ACTION_CREATE ||
 			     act->action_id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN ||
 			     act->action_id == (uint16_t)PROTO_ACTION_PAUSE ||
