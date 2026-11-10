@@ -10,6 +10,8 @@ Communication threads maintain the authoritative per-observer belief maps. After
 - /home/gamed/<gamename>/agents/<agentname>/<mapname>.str
 - /home/gamed/<gamename>/families/<familyname>/<mapname>.str
 
+The `families/` path is a leftover name. STR, MAP, and OBJ still store family fields. Leave them. The MAP6 pass is what removes them.
+
 Maps start empty/sparse. Team maps are owned by the message process (later cut).
 
 ## Persistence (`flush`)
