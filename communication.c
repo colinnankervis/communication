@@ -2751,40 +2751,63 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 		return TAKE_GM;
 	}
 	if (frame.type == PROTO_VIEW_CAPABILITY) {
-		uint8_t text[PROTO_CAPABILITY_MAX];
+		uint8_t raw[PROTO_CAPABILITY_ACTOR_HEADER + PROTO_CAPABILITY_MAX];
 		struct proto_action marker;
+		const uint8_t *text;
+		uint32_t text_n;
+		int caste = (uint32_t)session < PROTO_CONTROL_REGION_SESSION_CAP &&
+			    conns[session].agent && conns[session].registered &&
+			    conns[session].caste_id >= 1;
+		uint32_t max_n = caste ? PROTO_CAPABILITY_ACTOR_HEADER + PROTO_CAPABILITY_MAX
+				       : PROTO_CAPABILITY_MAX;
 
-		if (frame.nbytes == 0 || frame.nbytes > PROTO_CAPABILITY_MAX) {
-			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
-			return -1;
-		}
-		if (read_full(fd, text, frame.nbytes) != 0) {
-			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
-			return -1;
-		}
-		if (!proto_capability_bytes_ok(text, frame.nbytes)) {
-			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
-			return -1;
-		}
 		memset(&marker, 0, sizeof marker);
 		marker.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
-		/* The form names no actor. The one mind is the earliest
-		 * admitted unit. A player socket keeps the session account.
-		 */
-		if ((uint32_t)session < PROTO_CONTROL_REGION_SESSION_CAP &&
-		    conns[session].agent && conns[session].registered &&
-		    conns[session].caste_id >= 1) {
-			if (conns[session].admitted_n == 0 ||
-			    conns[session].admitted[0].actor_id == 0) {
+		if (frame.nbytes == 0 || frame.nbytes > max_n ||
+		    (caste && frame.nbytes < PROTO_CAPABILITY_ACTOR_HEADER)) {
+			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, marker.action_id, &marker);
+			return -1;
+		}
+		if (read_full(fd, raw, frame.nbytes) != 0) {
+			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, marker.action_id, &marker);
+			return -1;
+		}
+		if (caste) {
+			struct proto_capability_actor_header header;
+
+			memset(&header, 0, sizeof header);
+			memcpy(&header, raw, sizeof header);
+			if (header.magic != PROTO_CAPABILITY_ACTOR_MAGIC || header.reserved != 0) {
+				send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, marker.action_id, &marker);
+				return -1;
+			}
+			text = raw + sizeof header;
+			text_n = frame.nbytes - (uint32_t)sizeof header;
+			if (!proto_capability_bytes_ok(text, text_n)) {
+				send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, marker.action_id, &marker);
+				return -1;
+			}
+			if (header.actor_id == 0 || !admitted_actor((int)session, header.actor_id)) {
 				if (send_reject(fd, PROTO_VIEW_REJECT_NOT_ALLOWED, marker.action_id,
 						&marker) != 0)
 					return -1;
 				return TAKE_REFUSED;
 			}
-			actor = conns[session].admitted[0].actor_id;
+			actor = header.actor_id;
+		} else {
+			uint32_t magic = 0;
+
+			if (frame.nbytes >= 4)
+				memcpy(&magic, raw, sizeof magic);
+			if (magic == PROTO_CAPABILITY_ACTOR_MAGIC ||
+			    !proto_capability_bytes_ok(raw, frame.nbytes)) {
+				send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, marker.action_id, &marker);
+				return -1;
+			}
+			text = raw;
+			text_n = frame.nbytes;
 		}
-		queued = enqueue_command(session, &marker, actor, NULL, text, frame.nbytes,
-					 seq_out);
+		queued = enqueue_command(session, &marker, actor, NULL, text, text_n, seq_out);
 		if (queued == 1) {
 			send_reject(fd, PROTO_VIEW_REJECT_QUEUE_FULL, marker.action_id, &marker);
 			return -1;
