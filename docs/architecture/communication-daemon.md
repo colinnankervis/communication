@@ -109,9 +109,10 @@ There is no `family` table. HELLO kind for a script login is
 issues `1<<30` plus an id. `expires_unix` is 0. The HELLO name is
 the agent display name. The logging thread does not load a roster.
 A type 2 login does not `ENTER`. Script login does not `ENTER`
-and does not write `proto_comp_identity.family_id`. Nothing in
-this cut spawns a body. This cut does not send `caste.id` after
-`LGN1`. Frame widths stay TBD.
+and does not write `proto_comp_identity.family_id`. Login does
+not spawn a body. After HELLO the worker sends `PROTO_VIEW_CASTE`
+(type 15, 8 bytes). Birth and death are `PROTO_VIEW_ROSTER`
+(type 16, 24 bytes). `caste.id` is not inside `LGN1`.
 The table
 holds `PROTO_CONTROL_REGION_SESSION_CAP` (64) connections. A
 further TCP connection is accepted and closed before the login
@@ -264,9 +265,9 @@ of this process. The plane host is a child of the master, and it
 does not map this memory. The worker's login type is
 `PROTO_LOGIN_AGENT` (2). A type 3 frame is refused. After HELLO it speaks the ordinary view
 frames. One agent key has one socket per loaded caste. Those
-sockets share the agent account, and that caste's units are
-multiplexed on its own socket. Login does not
-create those units. This cut does not send `caste.id` after `LGN1`.
+sockets share the agent account, and that caste's units share
+its socket. Login does not create those units. After HELLO the
+worker sends `caste.id` as type 15.
 
 Each connection thread owns its socket. It hands plain records to
 the logging thread and waits its turn there. It does not hold the

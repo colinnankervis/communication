@@ -5,14 +5,14 @@ Companion to protocol `docs/architecture/family-demux.md`.
 ## On script login (type 2)
 
 - There is no `family` table and no `family_actor`. Do not read either.
-- Do not `ENTER`. The connection starts with zero bodies. Nothing in this cut spawns a body.
+- Do not `ENTER`. The connection starts with zero bodies. Login does not spawn a body.
 - Accept another login of the same agent key. Sockets of that key share `PROTO_AGENT_ACTOR_BASE` plus `agent.id`. `close_account` still shuts only the first matching `user_id`.
 - A type 3 frame is refused. `PROTO_LOGIN_AGENT_FAMILY` is deleted.
-- This cut does not send `caste.id` after `LGN1`. `caste.id` is still the routing id. The worker slot is not that id.
-- Fan entity views per unit `actor_id` on that socket.
+- After HELLO the worker sends `PROTO_VIEW_CASTE` (type 15, 8 bytes). `caste.id` is the routing id and is not inside `LGN1`. The worker slot is not that id.
+- One view is published on that socket. Birth and death are type 16 (24 bytes). Affordances are kept for every admitted unit. The legal-action observer and the one cargo pack stay on `admitted[0]` when the caste has a body.
 
 ## Routing
 
-Routing of a unit frame is by `actor_id` after the caste id has selected the connection. A frame without an `actor_id` is the system frame of that connection, not "the account is the body." Frame widths stay TBD.
+A caste capability is CAP1 plus the s-expression. The header actor must be admitted on that socket. The annex stores the s-expression alone. A frame without an `actor_id` is the system frame of that connection, not "the account is the body."
 
-Load and unload go to the agenthost. `spawnunit` and unit death go to the simulation. `spawnunit` is not built. It takes `caste.id`.
+Load, unload, and drop go to the agenthost. `spawnunit` and unit death go to the simulation. `spawnunit` is action 20 and takes `caste.id`.
