@@ -84,6 +84,7 @@
 #include "login/login.h"
 #include "region/region.h"
 #include "rulesets/ruleset5.h"
+#include "rulesets/ruleset6.h"
 #include "view/view.h"
 
 #include <errno.h>
@@ -191,7 +192,16 @@ struct conn_slot {
 	struct {
 		uint64_t object_id;
 		uint64_t actor_id;
+		int have_origin;
+		int32_t origin_x;
+		int32_t origin_y;
+		uint64_t origin_gen;
 	} admitted[PROTO_ACTOR_CAP];
+	/* Player socket. One viewport, centered on that account. */
+	int have_origin;
+	int32_t origin_x;
+	int32_t origin_y;
+	uint64_t origin_gen;
 };
 
 struct job_result {
@@ -373,6 +383,7 @@ static void note_build(void)
 {
 	const struct sim_ruleset *linked[] = {
 		sim_ruleset5_export(),
+		sim_ruleset6_export(),
 	};
 	size_t i;
 
@@ -391,6 +402,12 @@ static void note_build(void)
 	note("PROTO_MAP5_VERSION %u\n", PROTO_MAP5_VERSION);
 	note_magic("PROTO_OBJ5_MAGIC", PROTO_OBJ5_MAGIC);
 	note("PROTO_OBJ5_VERSION %u\n", PROTO_OBJ5_VERSION);
+	note_magic("PROTO_STORE6_MAGIC", PROTO_STORE6_MAGIC);
+	note("PROTO_STORE6_VERSION %u\n", PROTO_STORE6_VERSION);
+	note_magic("PROTO_MAP6_MAGIC", PROTO_MAP6_MAGIC);
+	note("PROTO_MAP6_VERSION %u\n", PROTO_MAP6_VERSION);
+	note_magic("PROTO_OBJ6_MAGIC", PROTO_OBJ6_MAGIC);
+	note("PROTO_OBJ6_VERSION %u\n", PROTO_OBJ6_VERSION);
 	note("PROTO_MAP_VERSION %u\n", PROTO_MAP_VERSION);
 	note_magic("PROTO_VIEW_MAGIC", PROTO_VIEW_MAGIC);
 	note_magic("PROTO_LOGIN_MAGIC", PROTO_LOGIN_MAGIC);
@@ -1594,6 +1611,23 @@ static const struct proto_map5_tail *map5_tail(const unsigned char *image,
 	return (const struct proto_map5_tail *)(image + off);
 }
 
+/* MAP6 cells are 24 bytes and the header is 40. Magic is read
+ * before any other field. A MAP5 image still uses map5_tail.
+ */
+static const struct proto_map5_tail *image_tail(const unsigned char *image,
+					       const struct proto_map_chunk *chunk)
+{
+	if (chunk != NULL && chunk->magic == PROTO_MAP6_MAGIC) {
+		const struct proto_map6_chunk *m6 = (const struct proto_map6_chunk *)chunk;
+		size_t off = sizeof *m6 +
+			     (size_t)m6->cell_count * sizeof(struct proto_map6_cell) +
+			     (size_t)PROTO_MAP5_OBJECT_CAP * sizeof(struct proto_map_object);
+
+		return (const struct proto_map5_tail *)(image + off);
+	}
+	return map5_tail(image, chunk);
+}
+
 static const struct proto_map5_publish *map5_publish(const unsigned char *image,
 						    const struct proto_map_chunk *chunk)
 {
@@ -1685,6 +1719,10 @@ static int store_registration(int slot, uint32_t caste_id, uint64_t account)
 		conns[slot].owner_account = account;
 		conns[slot].admitted_n = 0;
 		memset(conns[slot].admitted, 0, sizeof conns[slot].admitted);
+		conns[slot].have_origin = 0;
+		conns[slot].origin_x = 0;
+		conns[slot].origin_y = 0;
+		conns[slot].origin_gen = 0;
 		rc = 0;
 	}
 	pthread_mutex_unlock(&conn_mu);
@@ -1800,6 +1838,10 @@ static int emit_roster(int fd, int slot, const struct proto_map_object *objects,
 			return -1;
 		c->admitted[free_i].object_id = obj->object_id;
 		c->admitted[free_i].actor_id = obj->actor_id;
+		c->admitted[free_i].have_origin = 0;
+		c->admitted[free_i].origin_x = 0;
+		c->admitted[free_i].origin_y = 0;
+		c->admitted[free_i].origin_gen = 0;
 		live[free_i] = 1;
 	}
 	n = 0;
@@ -1815,6 +1857,10 @@ static int emit_roster(int fd, int slot, const struct proto_map_object *objects,
 			return -1;
 		c->admitted[i].actor_id = 0;
 		c->admitted[i].object_id = 0;
+		c->admitted[i].have_origin = 0;
+		c->admitted[i].origin_x = 0;
+		c->admitted[i].origin_y = 0;
+		c->admitted[i].origin_gen = 0;
 	}
 	c->admitted_n = n;
 	return 0;
@@ -1832,9 +1878,10 @@ static int send_ruleset5_results(int fd, int slot, const unsigned char *image,
 	const struct proto_map5_result *results;
 	uint32_t i;
 
-	if (chunk->magic != PROTO_MAP5_MAGIC || observer == 0)
+	if ((chunk->magic != PROTO_MAP5_MAGIC && chunk->magic != PROTO_MAP6_MAGIC) ||
+	    observer == 0)
 		return 0;
-	tail = map5_tail(image, chunk);
+	tail = image_tail(image, chunk);
 	if (tail->result_count > PROTO_MAP5_RESULT_CAP || tail->pub_count > PROTO_MAP5_OBJECT_CAP)
 		return -1;
 	pubs = (const struct proto_map5_pub *)(tail + 1);
@@ -1940,7 +1987,7 @@ static int send_name_table(struct bytebuf *out, const unsigned char *image,
 	uint32_t i;
 	uint32_t n = 0;
 
-	tail = map5_tail(image, chunk);
+	tail = image_tail(image, chunk);
 	if (tail->pub_count > PROTO_MAP5_OBJECT_CAP)
 		return -1;
 	pubs = (const struct proto_map5_pub *)(tail + 1);
@@ -1995,9 +2042,9 @@ static int send_affords(struct bytebuf *out, const unsigned char *image,
 	uint32_t actors = 0;
 	uint32_t a;
 
-	if (chunk->magic != PROTO_MAP5_MAGIC)
+	if (chunk->magic != PROTO_MAP5_MAGIC && chunk->magic != PROTO_MAP6_MAGIC)
 		return -1;
-	tail = map5_tail(image, chunk);
+	tail = image_tail(image, chunk);
 	if (tail->pub_count > PROTO_MAP5_OBJECT_CAP || tail->result_count > PROTO_MAP5_RESULT_CAP)
 		return -1;
 	pubs = (const struct proto_map5_pub *)(tail + 1);
@@ -2078,9 +2125,9 @@ static int send_cargo(struct bytebuf *out, const unsigned char *image,
 	struct proto_view_cargo hdr;
 	uint32_t i;
 
-	if (chunk->magic != PROTO_MAP5_MAGIC)
+	if (chunk->magic != PROTO_MAP5_MAGIC && chunk->magic != PROTO_MAP6_MAGIC)
 		return -1;
-	tail = map5_tail(image, chunk);
+	tail = image_tail(image, chunk);
 	if (tail->pub_count > PROTO_MAP5_OBJECT_CAP || tail->result_count > PROTO_MAP5_RESULT_CAP)
 		return -1;
 	pubs = (const struct proto_map5_pub *)(tail + 1);
@@ -2148,13 +2195,18 @@ static uint64_t actor_version(const unsigned char *image, const struct proto_map
 	uint32_t i;
 	uint32_t n;
 
-	if (image == NULL || chunk == NULL || chunk->magic != PROTO_MAP5_MAGIC || actor == 0)
+	if (image == NULL || chunk == NULL || actor == 0)
 		return 0;
-	mtail = map5_tail(image, chunk);
+	if (chunk->magic != PROTO_MAP5_MAGIC && chunk->magic != PROTO_MAP6_MAGIC)
+		return 0;
+	mtail = image_tail(image, chunk);
 	if (mtail->pub_count > PROTO_MAP5_OBJECT_CAP)
 		return 0;
 	mpubs = (const struct proto_map5_pub *)(mtail + 1);
-	n = chunk->object_count;
+	if (chunk->magic == PROTO_MAP6_MAGIC)
+		n = ((const struct proto_map6_chunk *)chunk)->object_count;
+	else
+		n = chunk->object_count;
 	if (n > mtail->pub_count)
 		n = mtail->pub_count;
 	for (i = 0; i < n; i++) {
@@ -2271,6 +2323,488 @@ static int append_snapshot(struct bytebuf *out, const struct proto_view_snapshot
 	return send_actions(out, chunk, actor);
 }
 
+static int in_view9(int32_t x, int32_t y, int32_t ox, int32_t oy)
+{
+	return x >= ox && y >= oy && x < ox + (int32_t)PROTO_VIEW6_SIDE &&
+	       y < oy + (int32_t)PROTO_VIEW6_SIDE;
+}
+
+static int origin_same(int slot, int caste, uint64_t actor, int32_t ox, int32_t oy,
+		       uint64_t gen)
+{
+	uint32_t i;
+
+	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return 0;
+	if (!caste) {
+		return conns[slot].have_origin && conns[slot].origin_x == ox &&
+		       conns[slot].origin_y == oy && conns[slot].origin_gen == gen;
+	}
+	for (i = 0; i < PROTO_ACTOR_CAP; i++) {
+		if (conns[slot].admitted[i].actor_id != actor)
+			continue;
+		return conns[slot].admitted[i].have_origin &&
+		       conns[slot].admitted[i].origin_x == ox &&
+		       conns[slot].admitted[i].origin_y == oy &&
+		       conns[slot].admitted[i].origin_gen == gen;
+	}
+	return 0;
+}
+
+static void origin_save(int slot, int caste, uint64_t actor, int32_t ox, int32_t oy,
+			uint64_t gen)
+{
+	uint32_t i;
+
+	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return;
+	if (!caste) {
+		conns[slot].have_origin = 1;
+		conns[slot].origin_x = ox;
+		conns[slot].origin_y = oy;
+		conns[slot].origin_gen = gen;
+		return;
+	}
+	for (i = 0; i < PROTO_ACTOR_CAP; i++) {
+		if (conns[slot].admitted[i].actor_id != actor)
+			continue;
+		conns[slot].admitted[i].have_origin = 1;
+		conns[slot].admitted[i].origin_x = ox;
+		conns[slot].admitted[i].origin_y = oy;
+		conns[slot].admitted[i].origin_gen = gen;
+		return;
+	}
+}
+
+static void map6_center(const struct proto_map_object *objects, uint32_t n, uint64_t actor,
+			int caste, int32_t *cx, int32_t *cy)
+{
+	uint32_t i;
+
+	*cx = 0;
+	*cy = 0;
+	for (i = 0; i < n; i++) {
+		int hit;
+
+		if (caste)
+			hit = objects[i].actor_id == actor;
+		else
+			hit = objects[i].object_id == PROTO_PLAYER_OBJECT_BASE + actor ||
+			      objects[i].actor_id == actor;
+		if (!hit)
+			continue;
+		*cx = objects[i].x;
+		*cy = objects[i].y;
+		return;
+	}
+}
+
+static const struct proto_map5_publish *publish_at(const struct proto_map5_tail *tail)
+{
+	const struct proto_map5_pub *pubs = (const struct proto_map5_pub *)(tail + 1);
+	const struct proto_map5_result *results =
+		(const struct proto_map5_result *)(pubs + PROTO_MAP5_OBJECT_CAP);
+	const struct proto_map5_affords *affords =
+		(const struct proto_map5_affords *)(results + PROTO_MAP5_RESULT_CAP);
+	const struct proto_map5_cargos *cargos = (const struct proto_map5_cargos *)(affords + 1);
+
+	return (const struct proto_map5_publish *)(cargos + 1);
+}
+
+/* rewrite is set when an object moved out of this window. The
+ * caller emits OBJECT_REMOVE for remove_id instead of the op.
+ */
+static int map6_keep_op(uint16_t code, const uint8_t *body, uint32_t n, int32_t ox, int32_t oy,
+			uint64_t actor, int *keep, int *rewrite, uint64_t *remove_id)
+{
+	*rewrite = 0;
+	*remove_id = 0;
+	if (code == (uint16_t)PROTO_DELTA_CELL_REPLACE || code == (uint16_t)PROTO_DELTA_CELL_ADD) {
+		struct proto_map6_cell cell;
+
+		if (n != sizeof cell)
+			return -1;
+		memcpy(&cell, body, sizeof cell);
+		*keep = in_view9(cell.x, cell.y, ox, oy);
+		return 0;
+	}
+	if (code == (uint16_t)PROTO_DELTA_CELL_REMOVE) {
+		int32_t x;
+		int32_t y;
+
+		if (n != 8u)
+			return -1;
+		memcpy(&x, body, sizeof x);
+		memcpy(&y, body + sizeof x, sizeof y);
+		*keep = in_view9(x, y, ox, oy);
+		return 0;
+	}
+	if (code == (uint16_t)PROTO_DELTA_OBJECT_REPLACE ||
+	    code == (uint16_t)PROTO_DELTA_OBJECT_ADD) {
+		struct proto_map_object obj;
+
+		if (n < sizeof obj)
+			return -1;
+		memcpy(&obj, body, sizeof obj);
+		if (in_view9(obj.x, obj.y, ox, oy)) {
+			*keep = 1;
+			return 0;
+		}
+		/* A new object outside this window was never drawn.
+		 * A replace outside it is the body leaving the last cell.
+		 */
+		if (code == (uint16_t)PROTO_DELTA_OBJECT_REPLACE) {
+			*keep = 1;
+			*rewrite = 1;
+			*remove_id = obj.object_id;
+			return 0;
+		}
+		*keep = 0;
+		return 0;
+	}
+	if (code == (uint16_t)PROTO_DELTA_OBJECT_REMOVE) {
+		*keep = 1;
+		return 0;
+	}
+	return keep_delta_op(code, body, n, actor, keep);
+}
+
+static int send_window_names(struct bytebuf *out, const struct proto_map5_pub *pubs,
+			     uint32_t pub_n, const struct proto_map_object *objects, uint32_t nobj,
+			     int32_t ox, int32_t oy)
+{
+	struct proto_view_names hdr;
+	uint32_t i;
+	uint32_t n = 0;
+
+	for (i = 0; i < nobj && i < pub_n; i++) {
+		if (!in_view9(objects[i].x, objects[i].y, ox, oy))
+			continue;
+		if (pubs[i].name_len > 0 && pubs[i].name_len <= PROTO_VIEW_NAME_MAX)
+			n++;
+	}
+	memset(&hdr, 0, sizeof hdr);
+	hdr.count = n;
+	if (buf_add(out, &hdr, sizeof hdr) != 0)
+		return -1;
+	for (i = 0; i < nobj && i < pub_n; i++) {
+		struct proto_view_name name;
+		unsigned char pad[4];
+		uint16_t len;
+		size_t pad_n;
+
+		if (!in_view9(objects[i].x, objects[i].y, ox, oy))
+			continue;
+		len = pubs[i].name_len;
+		if (len == 0 || len > PROTO_VIEW_NAME_MAX)
+			continue;
+		memset(&name, 0, sizeof name);
+		memset(pad, 0, sizeof pad);
+		name.object_id = pubs[i].object_id;
+		name.len = len;
+		if (buf_add(out, &name, sizeof name) != 0 ||
+		    buf_add(out, pubs[i].name, len) != 0)
+			return -1;
+		pad_n = (4u - ((size_t)len % 4u)) % 4u;
+		if (pad_n != 0 && buf_add(out, pad, pad_n) != 0)
+			return -1;
+	}
+	return 0;
+}
+
+/* This function frees image. One 9 by 9 per actor. A move that changes
+ * the window origin sends a snapshot. A still window sends the
+ * published delta filtered to that window.
+ */
+static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_gen, int *have_base,
+			  unsigned char *image)
+{
+	struct proto_map6_chunk hdr;
+	const struct proto_map6_chunk *m6;
+	const struct proto_map_object *objects;
+	const struct proto_map5_tail *tail;
+	const struct proto_map5_pub *pubs;
+	const struct proto_map5_publish *block = NULL;
+	struct proto_view_snapshot snap;
+	uint64_t actors[PROTO_ACTOR_CAP];
+	int32_t origins_x[PROTO_ACTOR_CAP];
+	int32_t origins_y[PROTO_ACTOR_CAP];
+	uint32_t nactors = 0;
+	int caste = 0;
+	int use_delta = 0;
+	uint64_t generation;
+
+	if (sent_gen != NULL)
+		*sent_gen = 0;
+	if (image == NULL || game_map_n < sizeof hdr) {
+		free(image);
+		return -1;
+	}
+	memcpy(&hdr, image, sizeof hdr);
+	if (hdr.magic != PROTO_MAP6_MAGIC || hdr.version != (uint16_t)PROTO_MAP6_VERSION ||
+	    hdr.reserved0 != 0 || hdr.reserved1 != 0 || hdr.cell_count == 0 ||
+	    hdr.cell_count > PROTO_MAP6_CELL_CAP || hdr.object_count > PROTO_MAP5_OBJECT_CAP ||
+	    game_map_n != proto_map6_image_bytes(hdr.cell_count)) {
+		free(image);
+		return -1;
+	}
+	m6 = (const struct proto_map6_chunk *)image;
+	objects = (const struct proto_map_object *)((const unsigned char *)(m6 + 1) +
+						    (size_t)m6->cell_count *
+							    sizeof(struct proto_map6_cell));
+	tail = image_tail(image, (const struct proto_map_chunk *)m6);
+	if (tail->pub_count > PROTO_MAP5_OBJECT_CAP || tail->result_count > PROTO_MAP5_RESULT_CAP) {
+		free(image);
+		return -1;
+	}
+	pubs = (const struct proto_map5_pub *)(tail + 1);
+	generation = m6->generation;
+	if (sent_gen != NULL)
+		*sent_gen = generation;
+	if (slot >= 0 && (uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP &&
+	    conns[slot].agent && conns[slot].registered && conns[slot].caste_id >= 1)
+		caste = 1;
+	if (send_ruleset5_results(fd, slot, image, (const struct proto_map_chunk *)m6,
+				  observer) != 0 ||
+	    emit_roster(fd, slot, objects, m6->object_count) != 0) {
+		free(image);
+		return -1;
+	}
+	if (caste) {
+		uint32_t i;
+
+		for (i = 0; i < PROTO_ACTOR_CAP; i++) {
+			if (conns[slot].admitted[i].actor_id == 0)
+				continue;
+			actors[nactors++] = conns[slot].admitted[i].actor_id;
+		}
+	} else if (observer != 0) {
+		actors[nactors++] = observer;
+	}
+	if (have_base != NULL && *have_base != 0) {
+		block = publish_at(tail);
+		if (block->kind == (uint32_t)PROTO_PUBLISH_DELTA)
+			use_delta = 1;
+		else if (block->kind != (uint32_t)PROTO_PUBLISH_FULL) {
+			free(image);
+			return -1;
+		}
+	}
+	{
+		uint8_t *pack;
+		uint32_t pack_n = 0;
+		uint32_t pack_cap;
+		struct proto_view_bundle bundle;
+		struct proto_frame frame;
+		uint32_t i;
+
+		pack_cap = (uint32_t)sizeof bundle +
+			   nactors * ((uint32_t)sizeof(struct proto_view_bundle_entry) +
+				      COMM_ENTRY_MAX);
+		pack = malloc(pack_cap);
+		if (pack == NULL) {
+			free(image);
+			return -1;
+		}
+		memset(&bundle, 0, sizeof bundle);
+		bundle.generation = generation;
+		bundle.count = nactors;
+		memcpy(pack, &bundle, sizeof bundle);
+		pack_n = (uint32_t)sizeof bundle;
+		for (i = 0; i < nactors; i++) {
+			struct proto_view_bundle_entry ent;
+			struct proto_view6_window win;
+			struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
+			struct proto_map_object shown[PROTO_VIEW_MAX_OBJECTS];
+			struct bytebuf buf;
+			int32_t cx;
+			int32_t cy;
+			uint32_t nshown = 0;
+			uint32_t o;
+			uint32_t start;
+			int snap_this;
+
+			map6_center(objects, m6->object_count, actors[i], caste, &cx, &cy);
+			if (ruleset6_extract_viewport(image, cx, cy, &win, cells) != 0) {
+				free(pack);
+				free(image);
+				return -1;
+			}
+			win.publisher = caste ? actors[i] : 0;
+			origins_x[i] = win.origin_x;
+			origins_y[i] = win.origin_y;
+			for (o = 0; o < m6->object_count && nshown < PROTO_VIEW_MAX_OBJECTS; o++) {
+				if (!in_view9(objects[o].x, objects[o].y, win.origin_x,
+					      win.origin_y))
+					continue;
+				shown[nshown++] = objects[o];
+			}
+			memset(&snap, 0, sizeof snap);
+			snap.generation = generation;
+			snap.cell_count = PROTO_VIEW6_CELLS;
+			snap.object_count = nshown;
+			snap.ruleset_id = 6u;
+			snap.sim_tick = tail->sim_tick;
+			snap.world_version = tail->world_version;
+			snap.agent_version =
+				actor_version(image, (const struct proto_map_chunk *)m6, objects,
+					      actors[i]);
+			if ((m6->flags & PROTO_MAP_PAUSED) != 0)
+				snap.flags |= (uint32_t)PROTO_VIEW_PAUSED;
+			if ((m6->flags & PROTO_MAP_PAUSE_GM) != 0)
+				snap.flags |= (uint32_t)PROTO_VIEW_PAUSE_GM;
+			snap_this = !use_delta ||
+				    !origin_same(slot, caste, actors[i], win.origin_x, win.origin_y,
+						 win.world_gen);
+			memset(&ent, 0, sizeof ent);
+			ent.actor_id = actors[i];
+			start = pack_n + (uint32_t)sizeof ent;
+			if (start > pack_cap) {
+				free(pack);
+				free(image);
+				return -1;
+			}
+			buf.p = pack + start;
+			buf.n = 0;
+			buf.cap = pack_cap - start;
+			if (!snap_this &&
+			    block != NULL) {
+				uint8_t kept[PROTO_DELTA_MAX];
+				uint32_t kept_n = 0;
+				uint32_t op_count = 0;
+				uint32_t off = 0;
+				uint32_t k;
+				struct proto_view_delta delta;
+				int bad = 0;
+
+				if (block->reserved != 0 || block->op_bytes > PROTO_DELTA_MAX)
+					bad = 1;
+				for (k = 0; !bad && k < block->op_count; k++) {
+					struct proto_delta_op op;
+					int keep = 0;
+					int rewrite = 0;
+					uint64_t remove_id = 0;
+
+					if (off > block->op_bytes ||
+					    sizeof op > block->op_bytes - off) {
+						bad = 1;
+						break;
+					}
+					memcpy(&op, block->ops + off, sizeof op);
+					off += (uint32_t)sizeof op;
+					if (op.reserved != 0 || op.nbytes > block->op_bytes - off) {
+						bad = 1;
+						break;
+					}
+					if (map6_keep_op(op.code, block->ops + off, op.nbytes,
+							 win.origin_x, win.origin_y, actors[i],
+							 &keep, &rewrite, &remove_id) != 0) {
+						bad = 1;
+						break;
+					}
+					if (keep && rewrite) {
+						struct proto_delta_op rem;
+
+						memset(&rem, 0, sizeof rem);
+						rem.code = (uint16_t)PROTO_DELTA_OBJECT_REMOVE;
+						rem.nbytes = (uint32_t)sizeof remove_id;
+						if (kept_n + sizeof rem + sizeof remove_id >
+						    PROTO_DELTA_MAX) {
+							bad = 1;
+							break;
+						}
+						memcpy(kept + kept_n, &rem, sizeof rem);
+						kept_n += (uint32_t)sizeof rem;
+						memcpy(kept + kept_n, &remove_id, sizeof remove_id);
+						kept_n += (uint32_t)sizeof remove_id;
+						op_count++;
+					} else if (keep) {
+						if (kept_n + sizeof op + op.nbytes > PROTO_DELTA_MAX) {
+							bad = 1;
+							break;
+						}
+						memcpy(kept + kept_n, &op, sizeof op);
+						kept_n += (uint32_t)sizeof op;
+						if (op.nbytes != 0)
+							memcpy(kept + kept_n, block->ops + off,
+						       op.nbytes);
+						kept_n += op.nbytes;
+						op_count++;
+					}
+					off += op.nbytes;
+				}
+				if (!bad && off != block->op_bytes)
+					bad = 1;
+				if (!bad) {
+					memset(&delta, 0, sizeof delta);
+					delta.generation = snap.generation;
+					delta.flags = snap.flags & (uint32_t)~PROTO_VIEW_MORE;
+					delta.op_count = op_count;
+					delta.ruleset_id = 6u;
+					delta.sim_tick = snap.sim_tick;
+					delta.base_world_version = block->base_world_version;
+					delta.world_version = block->world_version;
+					delta.agent_version = snap.agent_version;
+					if (buf_add(&buf, &delta, sizeof delta) != 0 ||
+					    buf_add(&buf, &win, sizeof win) != 0 ||
+					    (kept_n != 0 && buf_add(&buf, kept, kept_n) != 0))
+						bad = 1;
+				}
+				if (bad) {
+					buf.n = 0;
+					snap_this = 1;
+				} else {
+					ent.kind = (uint16_t)PROTO_VIEW_DELTA;
+				}
+			}
+			if (snap_this) {
+				buf.n = 0;
+				ent.kind = (uint16_t)PROTO_VIEW_SNAPSHOT;
+				if (buf_add(&buf, &snap, sizeof snap) != 0 ||
+				    buf_add(&buf, &win, sizeof win) != 0 ||
+				    buf_add(&buf, cells, sizeof cells) != 0 ||
+				    (nshown != 0 &&
+				     buf_add(&buf, shown, (size_t)nshown * sizeof shown[0]) != 0) ||
+				    send_window_names(&buf, pubs, tail->pub_count, objects,
+						      m6->object_count, win.origin_x,
+						      win.origin_y) != 0 ||
+				    send_affords(&buf, image, (const struct proto_map_chunk *)m6,
+						 actors[i]) != 0 ||
+				    send_cargo(&buf, image, (const struct proto_map_chunk *)m6,
+					       actors[i]) != 0 ||
+				    send_actions(&buf, (const struct proto_map_chunk *)m6,
+						 actors[i]) != 0) {
+					free(pack);
+					free(image);
+					return -1;
+				}
+			}
+			ent.nbytes = buf.n;
+			memcpy(pack + pack_n, &ent, sizeof ent);
+			pack_n = start + buf.n;
+		}
+		memset(&frame, 0, sizeof frame);
+		frame.magic = PROTO_VIEW_MAGIC;
+		frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+		frame.type = (uint16_t)PROTO_VIEW_BUNDLE;
+		frame.nbytes = pack_n;
+		if (write_full(fd, &frame, sizeof frame) != 0 ||
+		    (pack_n != 0 && write_full(fd, pack, pack_n) != 0)) {
+			free(pack);
+			free(image);
+			return -1;
+		}
+		free(pack);
+		for (i = 0; i < nactors; i++)
+			origin_save(slot, caste, actors[i], origins_x[i], origins_y[i],
+				    m6->world_gen);
+	}
+	if (have_base != NULL)
+		*have_base = 1;
+	free(image);
+	return 0;
+}
+
 static int send_observation(int fd, int slot, uint64_t observer, uint64_t *sent_gen, int *have_base)
 {
 	struct proto_view_snapshot snap;
@@ -2333,6 +2867,13 @@ static int send_observation(int fd, int slot, uint64_t observer, uint64_t *sent_
 	if (!stable) {
 		free(image);
 		return -1;
+	}
+	{
+		uint32_t magic = 0;
+
+		memcpy(&magic, image, sizeof magic);
+		if (magic == PROTO_MAP6_MAGIC)
+			return send_map6_view(fd, slot, observer, sent_gen, have_base, image);
 	}
 	memcpy(&chunk, image, sizeof chunk);
 	need = sizeof chunk;
@@ -3429,6 +3970,10 @@ static int claim_slot(int fd, const struct job_result *result)
 		conns[i].owner_account = 0;
 		conns[i].admitted_n = 0;
 		memset(conns[i].admitted, 0, sizeof conns[i].admitted);
+		conns[i].have_origin = 0;
+		conns[i].origin_x = 0;
+		conns[i].origin_y = 0;
+		conns[i].origin_gen = 0;
 		if (result->roster_n > 0 && result->roster_n <= COMM_ROSTER_CAP) {
 			conns[i].roster_n = result->roster_n;
 			memcpy(conns[i].roster, result->roster,
@@ -3467,6 +4012,10 @@ static void release_slot(int slot)
 		conns[slot].owner_account = 0;
 		conns[slot].admitted_n = 0;
 		memset(conns[slot].admitted, 0, sizeof conns[slot].admitted);
+		conns[slot].have_origin = 0;
+		conns[slot].origin_x = 0;
+		conns[slot].origin_y = 0;
+		conns[slot].origin_gen = 0;
 	}
 	pthread_mutex_unlock(&conn_mu);
 }
@@ -3664,11 +4213,22 @@ static void close_removed(int slot, uint32_t seq, uint64_t actor)
 		return;
 	}
 	chunk = (const struct proto_map_chunk *)image;
-	if (!map_image_ok(chunk, game_map_n, 0, 0)) {
+	if (chunk->magic == PROTO_MAP6_MAGIC) {
+		const struct proto_map6_chunk *m6 = (const struct proto_map6_chunk *)image;
+
+		if (m6->version != (uint16_t)PROTO_MAP6_VERSION || m6->reserved0 != 0 ||
+		    m6->reserved1 != 0 || m6->cell_count == 0 ||
+		    m6->cell_count > PROTO_MAP6_CELL_CAP ||
+		    m6->object_count > PROTO_MAP5_OBJECT_CAP ||
+		    game_map_n != proto_map6_image_bytes(m6->cell_count)) {
+			free(image);
+			return;
+		}
+	} else if (!map_image_ok(chunk, game_map_n, 0, 0)) {
 		free(image);
 		return;
 	}
-	tail = map5_tail(image, chunk);
+	tail = image_tail(image, chunk);
 	if (tail->result_count > PROTO_MAP5_RESULT_CAP || tail->pub_count > PROTO_MAP5_OBJECT_CAP) {
 		free(image);
 		return;
@@ -3993,10 +4553,13 @@ static int ruleset_ok(const struct sim_ruleset *candidate, const char *name)
 
 static const struct sim_ruleset *match_ruleset(const char *name)
 {
-	const struct sim_ruleset *candidate = sim_ruleset5_export();
+	const struct sim_ruleset *ruleset6 = sim_ruleset6_export();
+	const struct sim_ruleset *ruleset5 = sim_ruleset5_export();
 
-	if (ruleset_ok(candidate, name))
-		return candidate;
+	if (ruleset_ok(ruleset6, name))
+		return ruleset6;
+	if (ruleset_ok(ruleset5, name))
+		return ruleset5;
 	return NULL;
 }
 
