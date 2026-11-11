@@ -22,8 +22,11 @@ build:
 ../ruleset/build/libruleset5.a:
 	$(MAKE) -C ../ruleset build/libruleset5.a
 
-build/communication: communication.c ../ruleset/build/libruleset5.a | build
-	$(CC) $(CFLAGS) $(MYSQL_CFLAGS) -o $@ communication.c ../ruleset/build/libruleset5.a $(MYSQL_LIBS) $(CRYPTO_LIBS) -lpthread
+../ruleset/build/libruleset6.a:
+	$(MAKE) -C ../ruleset build/libruleset6.a
+
+build/communication: communication.c ../ruleset/build/libruleset5.a ../ruleset/build/libruleset6.a | build
+	$(CC) $(CFLAGS) $(MYSQL_CFLAGS) -o $@ communication.c ../ruleset/build/libruleset5.a ../ruleset/build/libruleset6.a $(MYSQL_LIBS) $(CRYPTO_LIBS) -lpthread
 
 clean:
 	rm -rf build
