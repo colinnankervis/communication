@@ -46,8 +46,9 @@
  * connection's session. A player command is stamped with the session
  * account. A registered caste keeps the command's unit actor id when
  * that id was admitted. A memory agent keeps the session account.
- * A capability frame carries no actor. A registered caste stamps
- * the earliest admitted unit actor, and an empty roster is refused.
+ * A capability names its actor. A registered caste accepts that
+ * actor only when the slot table holds it. One command may be in
+ * the ring per actor. A second is PROTO_VIEW_REJECT_BUSY.
  * A player capability keeps the session account.
  * This process waits until the simulation applies that slot, then
  * sends a new snapshot and the same actions. ruleset5 sends a
@@ -190,7 +191,7 @@ struct conn_slot {
 	struct {
 		uint64_t object_id;
 		uint64_t actor_id;
-	} admitted[PROTO_MAP5_OBJECT_CAP];
+	} admitted[PROTO_ACTOR_CAP];
 };
 
 struct job_result {
@@ -1579,8 +1580,6 @@ static int send_view(int fd, uint16_t type, const void *payload, uint32_t nbytes
 	return write_full(fd, payload, nbytes);
 }
 
-static int send_actions(int fd, const struct proto_map_chunk *image, uint64_t observer);
-
 /* sent_gen receives the generation of the copy that was written.
  * The caller stores that, not a later load, so a move during the
  * send is still delivered on the next pass.
@@ -1631,7 +1630,7 @@ static int admitted_actor(int slot, uint64_t actor_id)
 
 	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP || actor_id == 0)
 		return 0;
-	for (i = 0; i < conns[slot].admitted_n; i++) {
+	for (i = 0; i < PROTO_ACTOR_CAP; i++) {
 		if (conns[slot].admitted[i].actor_id == actor_id)
 			return 1;
 	}
@@ -1685,6 +1684,7 @@ static int store_registration(int slot, uint32_t caste_id, uint64_t account)
 		conns[slot].registered = 1;
 		conns[slot].owner_account = account;
 		conns[slot].admitted_n = 0;
+		memset(conns[slot].admitted, 0, sizeof conns[slot].admitted);
 		rc = 0;
 	}
 	pthread_mutex_unlock(&conn_mu);
@@ -1753,12 +1753,13 @@ static int send_roster(int fd, uint32_t op, uint64_t actor_id, uint64_t object_i
 }
 
 /* Births for this caste that are not yet admitted, then deaths for
- * admitted objects missing from this image. The view follows.
+ * admitted objects missing from this image. A free slot is the
+ * lowest empty index. Death clears that index and leaves the rest.
  */
 static int emit_roster(int fd, int slot, const struct proto_map_object *objects, uint32_t count)
 {
 	struct conn_slot *c;
-	uint8_t live[PROTO_MAP5_OBJECT_CAP];
+	uint8_t live[PROTO_ACTOR_CAP];
 	uint16_t n;
 	uint16_t i;
 	uint32_t o;
@@ -1774,10 +1775,16 @@ static int emit_roster(int fd, int slot, const struct proto_map_object *objects,
 	for (o = 0; o < count; o++) {
 		const struct proto_map_object *obj = &objects[o];
 		int have = 0;
+		int free_i = -1;
 
 		if (obj->caste_id != c->caste_id || obj->object_id == 0 || obj->actor_id == 0)
 			continue;
-		for (i = 0; i < c->admitted_n; i++) {
+		for (i = 0; i < PROTO_ACTOR_CAP; i++) {
+			if (c->admitted[i].actor_id == 0) {
+				if (free_i < 0)
+					free_i = (int)i;
+				continue;
+			}
 			if (c->admitted[i].object_id != obj->object_id)
 				continue;
 			c->admitted[i].actor_id = obj->actor_id;
@@ -1787,26 +1794,27 @@ static int emit_roster(int fd, int slot, const struct proto_map_object *objects,
 		}
 		if (have)
 			continue;
-		if (c->admitted_n >= PROTO_MAP5_OBJECT_CAP)
+		if (free_i < 0)
 			continue;
 		if (send_roster(fd, PROTO_ROSTER_BIRTH, obj->actor_id, obj->object_id) != 0)
 			return -1;
-		c->admitted[c->admitted_n].object_id = obj->object_id;
-		c->admitted[c->admitted_n].actor_id = obj->actor_id;
-		live[c->admitted_n] = 1;
-		c->admitted_n++;
+		c->admitted[free_i].object_id = obj->object_id;
+		c->admitted[free_i].actor_id = obj->actor_id;
+		live[free_i] = 1;
 	}
 	n = 0;
-	for (i = 0; i < c->admitted_n; i++) {
+	for (i = 0; i < PROTO_ACTOR_CAP; i++) {
+		if (c->admitted[i].actor_id == 0)
+			continue;
 		if (live[i]) {
-			if (n != i)
-				c->admitted[n] = c->admitted[i];
 			n++;
 			continue;
 		}
 		if (send_roster(fd, PROTO_ROSTER_DEATH, c->admitted[i].actor_id,
 				c->admitted[i].object_id) != 0)
 			return -1;
+		c->admitted[i].actor_id = 0;
+		c->admitted[i].object_id = 0;
 	}
 	c->admitted_n = n;
 	return 0;
@@ -1903,8 +1911,27 @@ static int send_ruleset5_results(int fd, int slot, const unsigned char *image,
 	return 0;
 }
 
+struct bytebuf {
+	uint8_t *p;
+	uint32_t n;
+	uint32_t cap;
+};
+
+static int buf_add(struct bytebuf *b, const void *src, size_t n)
+{
+	if (b == NULL || b->n > b->cap || n > (size_t)(b->cap - b->n))
+		return -1;
+	if (n != 0)
+		memcpy(b->p + b->n, src, n);
+	b->n += (uint32_t)n;
+	return 0;
+}
+
+static int send_actions(struct bytebuf *out, const struct proto_map_chunk *image,
+			uint64_t observer);
+
 /* Bytes after the object list. Not a frame. count, then each name. */
-static int send_name_table(int fd, const unsigned char *image,
+static int send_name_table(struct bytebuf *out, const unsigned char *image,
 			   const struct proto_map_chunk *chunk)
 {
 	const struct proto_map5_tail *tail;
@@ -1923,7 +1950,7 @@ static int send_name_table(int fd, const unsigned char *image,
 	}
 	memset(&hdr, 0, sizeof hdr);
 	hdr.count = n;
-	if (write_full(fd, &hdr, sizeof hdr) != 0)
+	if (buf_add(out, &hdr, sizeof hdr) != 0)
 		return -1;
 	for (i = 0; i < tail->pub_count; i++) {
 		struct proto_view_name name;
@@ -1938,11 +1965,11 @@ static int send_name_table(int fd, const unsigned char *image,
 		memset(pad, 0, sizeof pad);
 		name.object_id = pubs[i].object_id;
 		name.len = len;
-		if (write_full(fd, &name, sizeof name) != 0 ||
-		    write_full(fd, pubs[i].name, len) != 0)
+		if (buf_add(out, &name, sizeof name) != 0 ||
+		    buf_add(out, pubs[i].name, len) != 0)
 			return -1;
 		pad_n = (4u - ((size_t)len % 4u)) % 4u;
-		if (pad_n != 0 && write_full(fd, pad, pad_n) != 0)
+		if (pad_n != 0 && buf_add(out, pad, pad_n) != 0)
 			return -1;
 	}
 	return 0;
@@ -1955,7 +1982,7 @@ static int send_name_table(int fd, const unsigned char *image,
  * those records. This daemon does not decide which of the
  * remaining targets are legal.
  */
-static int send_affords(int fd, int slot, const unsigned char *image,
+static int send_affords(struct bytebuf *out, const unsigned char *image,
 			const struct proto_map_chunk *chunk, uint64_t observer)
 {
 	const struct proto_map5_tail *tail;
@@ -1986,26 +2013,13 @@ static int send_affords(int fd, int slot, const unsigned char *image,
 
 		if (actor->action_count > PROTO_MAP5_AFFORD_ACTIONS)
 			return -1;
+		if (actor->actor_id != observer)
+			continue;
 		for (i = 0; i < actor->action_count; i++) {
 			const struct proto_map5_afford_action *act = &actor->actions[i];
 
 			if (act->target_count > PROTO_MAP5_AFFORD_TARGETS)
 				return -1;
-			if (actor->actor_id >= PROTO_UNIT_ACTOR_BASE) {
-				if (!admitted_actor(slot, actor->actor_id))
-					continue;
-			} else if (actor->actor_id != observer &&
-			    (act->action_id == (uint16_t)PROTO_ACTION_DEPOSIT ||
-			     act->action_id == (uint16_t)PROTO_ACTION_KICK ||
-			     act->action_id == (uint16_t)PROTO_ACTION_DESTROY ||
-			     act->action_id == (uint16_t)PROTO_ACTION_SCAN ||
-			     act->action_id == (uint16_t)PROTO_ACTION_CREATE ||
-			     act->action_id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN ||
-			     act->action_id == (uint16_t)PROTO_ACTION_PAUSE ||
-			     act->action_id == (uint16_t)PROTO_ACTION_UNPAUSE ||
-			     act->action_id == (uint16_t)PROTO_ACTION_TRACE_MODE ||
-			     act->action_id == (uint16_t)PROTO_ACTION_TRACE_TARGET))
-				continue;
 			keep[a][i] = 1;
 			keep_n[a]++;
 		}
@@ -2014,7 +2028,7 @@ static int send_affords(int fd, int slot, const unsigned char *image,
 	}
 	memset(&hdr, 0, sizeof hdr);
 	hdr.actor_count = actors;
-	if (write_full(fd, &hdr, sizeof hdr) != 0)
+	if (buf_add(out, &hdr, sizeof hdr) != 0)
 		return -1;
 	for (a = 0; a < map->actor_count; a++) {
 		const struct proto_map5_afford_actor *actor = &map->actors[a];
@@ -2026,7 +2040,7 @@ static int send_affords(int fd, int slot, const unsigned char *image,
 		memset(&ahead, 0, sizeof ahead);
 		ahead.actor_id = actor->actor_id;
 		ahead.action_count = keep_n[a];
-		if (write_full(fd, &ahead, sizeof ahead) != 0)
+		if (buf_add(out, &ahead, sizeof ahead) != 0)
 			return -1;
 		for (i = 0; i < actor->action_count; i++) {
 			const struct proto_map5_afford_action *act = &actor->actions[i];
@@ -2038,10 +2052,10 @@ static int send_affords(int fd, int slot, const unsigned char *image,
 			memset(&ahdr, 0, sizeof ahdr);
 			ahdr.action_id = act->action_id;
 			ahdr.target_count = act->target_count;
-			if (write_full(fd, &ahdr, sizeof ahdr) != 0)
+			if (buf_add(out, &ahdr, sizeof ahdr) != 0)
 				return -1;
 			for (t = 0; t < act->target_count; t++) {
-				if (write_full(fd, &act->targets[t], sizeof act->targets[t]) != 0)
+				if (buf_add(out, &act->targets[t], sizeof act->targets[t]) != 0)
 					return -1;
 			}
 		}
@@ -2052,8 +2066,8 @@ static int send_affords(int fd, int slot, const unsigned char *image,
 /* This observer's pack. Count 0 is the 16-byte header and no items.
  * Another account's pack is not written.
  */
-static int send_cargo(int fd, int slot, const unsigned char *image,
-		      const struct proto_map_chunk *chunk, uint64_t observer)
+static int send_cargo(struct bytebuf *out, const unsigned char *image,
+		      const struct proto_map_chunk *chunk, uint64_t cargo_id)
 {
 	const struct proto_map5_tail *tail;
 	const struct proto_map5_pub *pubs;
@@ -2062,13 +2076,7 @@ static int send_cargo(int fd, int slot, const unsigned char *image,
 	const struct proto_map5_cargos *cargos;
 	const struct proto_map5_cargo_pack *pack = NULL;
 	struct proto_view_cargo hdr;
-	uint64_t cargo_id = observer;
 	uint32_t i;
-
-	if (slot >= 0 && (uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP &&
-	    conns[slot].agent && conns[slot].registered && conns[slot].caste_id >= 1 &&
-	    conns[slot].admitted_n > 0)
-		cargo_id = conns[slot].admitted[0].actor_id;
 
 	if (chunk->magic != PROTO_MAP5_MAGIC)
 		return -1;
@@ -2101,7 +2109,7 @@ static int send_cargo(int fd, int slot, const unsigned char *image,
 		hdr.count = pack->count;
 		hdr.cap = pack->cap;
 	}
-	if (write_full(fd, &hdr, sizeof hdr) != 0)
+	if (buf_add(out, &hdr, sizeof hdr) != 0)
 		return -1;
 	if (pack == NULL)
 		return 0;
@@ -2119,39 +2127,203 @@ static int send_cargo(int fd, int slot, const unsigned char *image,
 		item.designation_id = src->designation_id;
 		item.quantity = src->quantity;
 		item.name_len = len;
-		if (write_full(fd, &item, sizeof item) != 0)
+		if (buf_add(out, &item, sizeof item) != 0)
 			return -1;
-		if (len != 0 && write_full(fd, src->name, len) != 0)
+		if (len != 0 && buf_add(out, src->name, len) != 0)
 			return -1;
 		pad_n = (4u - ((size_t)len % 4u)) % 4u;
-		if (pad_n != 0 && write_full(fd, pad, pad_n) != 0)
+		if (pad_n != 0 && buf_add(out, pad, pad_n) != 0)
 			return -1;
 	}
 	return 0;
 }
 
+#define COMM_ENTRY_MAX 65536u
+
+static uint64_t actor_version(const unsigned char *image, const struct proto_map_chunk *chunk,
+			      const struct proto_map_object *objects, uint64_t actor)
+{
+	const struct proto_map5_tail *mtail;
+	const struct proto_map5_pub *mpubs;
+	uint32_t i;
+	uint32_t n;
+
+	if (image == NULL || chunk == NULL || chunk->magic != PROTO_MAP5_MAGIC || actor == 0)
+		return 0;
+	mtail = map5_tail(image, chunk);
+	if (mtail->pub_count > PROTO_MAP5_OBJECT_CAP)
+		return 0;
+	mpubs = (const struct proto_map5_pub *)(mtail + 1);
+	n = chunk->object_count;
+	if (n > mtail->pub_count)
+		n = mtail->pub_count;
+	for (i = 0; i < n; i++) {
+		if (objects[i].actor_id == actor)
+			return mpubs[i].agent_version;
+	}
+	for (i = 0; i < mtail->pub_count; i++) {
+		if (mpubs[i].account_id == actor)
+			return mpubs[i].agent_version;
+	}
+	return 0;
+}
+
+static int keep_delta_op(uint16_t code, const uint8_t *body, uint32_t n, uint64_t actor, int *keep)
+{
+	uint64_t id = 0;
+
+	if (code >= (uint16_t)PROTO_DELTA_CELL_REPLACE &&
+	    code <= (uint16_t)PROTO_DELTA_OBJECT_REMOVE) {
+		*keep = 1;
+		return 0;
+	}
+	if (code < (uint16_t)PROTO_DELTA_AFFORD_REPLACE ||
+	    code > (uint16_t)PROTO_DELTA_CARGO_REMOVE)
+		return -1;
+	if (n < sizeof id)
+		return -1;
+	memcpy(&id, body, sizeof id);
+	*keep = id == actor;
+	return 0;
+}
+
+static int append_delta(struct bytebuf *out, const struct proto_map5_publish *block,
+			const struct proto_view_snapshot *snap, uint64_t actor)
+{
+	uint8_t kept[PROTO_DELTA_MAX];
+	uint32_t kept_n = 0;
+	uint32_t op_count = 0;
+	uint32_t off = 0;
+	uint32_t i;
+	struct proto_view_delta delta;
+
+	if (block->reserved != 0 || block->op_bytes > PROTO_DELTA_MAX)
+		return -1;
+	for (i = 0; i < block->op_count; i++) {
+		struct proto_delta_op op;
+		int keep = 0;
+
+		if (off > block->op_bytes || sizeof op > block->op_bytes - off)
+			return -1;
+		memcpy(&op, block->ops + off, sizeof op);
+		off += (uint32_t)sizeof op;
+		if (op.reserved != 0 || op.nbytes > block->op_bytes - off)
+			return -1;
+		if (keep_delta_op(op.code, block->ops + off, op.nbytes, actor, &keep) != 0)
+			return -1;
+		if (keep) {
+			if (kept_n + sizeof op + op.nbytes > PROTO_DELTA_MAX)
+				return -1;
+			memcpy(kept + kept_n, &op, sizeof op);
+			kept_n += (uint32_t)sizeof op;
+			if (op.nbytes != 0)
+				memcpy(kept + kept_n, block->ops + off, op.nbytes);
+			kept_n += op.nbytes;
+			op_count++;
+		}
+		off += op.nbytes;
+	}
+	if (off != block->op_bytes)
+		return -1;
+	memset(&delta, 0, sizeof delta);
+	delta.generation = snap->generation;
+	delta.flags = snap->flags & (uint32_t)~PROTO_VIEW_MORE;
+	delta.op_count = op_count;
+	delta.ruleset_id = snap->ruleset_id;
+	delta.sim_tick = snap->sim_tick;
+	delta.base_world_version = block->base_world_version;
+	delta.world_version = block->world_version;
+	delta.agent_version = snap->agent_version;
+	if (buf_add(out, &delta, sizeof delta) != 0 ||
+	    (kept_n != 0 && buf_add(out, kept, kept_n) != 0))
+		return -1;
+	return 0;
+}
+
+static int append_snapshot(struct bytebuf *out, const struct proto_view_snapshot *snap,
+			   const unsigned char *image, const struct proto_map_chunk *chunk,
+			   const struct proto_map_cell *cells, const struct proto_map_object *objects,
+			   uint64_t actor)
+{
+	struct proto_view_snapshot one = *snap;
+
+	one.agent_version = actor_version(image, chunk, objects, actor);
+	one.flags &= (uint32_t)~PROTO_VIEW_MORE;
+	if (buf_add(out, &one, sizeof one) != 0)
+		return -1;
+	if (chunk != NULL && chunk->cell_count != 0 &&
+	    buf_add(out, cells, (size_t)chunk->cell_count * sizeof *cells) != 0)
+		return -1;
+	if (chunk != NULL && chunk->object_count != 0 &&
+	    buf_add(out, objects, (size_t)chunk->object_count * sizeof *objects) != 0)
+		return -1;
+	if (one.ruleset_id == 5u && chunk != NULL &&
+	    (send_name_table(out, image, chunk) != 0 ||
+	     send_affords(out, image, chunk, actor) != 0 ||
+	     send_cargo(out, image, chunk, actor) != 0))
+		return -1;
+	if (chunk == NULL) {
+		struct proto_view_actions acts;
+
+		memset(&acts, 0, sizeof acts);
+		return buf_add(out, &acts, sizeof acts);
+	}
+	return send_actions(out, chunk, actor);
+}
+
 static int send_observation(int fd, int slot, uint64_t observer, uint64_t *sent_gen, int *have_base)
 {
 	struct proto_view_snapshot snap;
-	struct proto_view_actions actions;
 	struct proto_map_chunk chunk;
 	unsigned char *image = NULL;
-	const struct proto_map_cell *cells;
-	const struct proto_map_object *objects;
+	const struct proto_map_cell *cells = NULL;
+	const struct proto_map_object *objects = NULL;
 	size_t need;
 	size_t tail;
 	uint64_t generation = 0;
-	uint64_t legal = observer;
+	uint64_t actors[PROTO_ACTOR_CAP];
+	uint32_t nactors = 0;
+	int caste = 0;
 	int stable = 0;
+	int use_delta = 0;
+	const struct proto_map5_publish *block = NULL;
 
 	memset(&snap, 0, sizeof snap);
-	memset(&actions, 0, sizeof actions);
+	memset(&chunk, 0, sizeof chunk);
 	if (sent_gen != NULL)
 		*sent_gen = 0;
+	if (slot >= 0 && (uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP &&
+	    conns[slot].agent && conns[slot].registered && conns[slot].caste_id >= 1)
+		caste = 1;
 	if (game_map == NULL) {
-		if (send_view(fd, PROTO_VIEW_SNAPSHOT, &snap, (uint32_t)sizeof snap) != 0)
+		uint8_t entry[256];
+		struct bytebuf buf;
+		struct proto_view_bundle bundle;
+		struct proto_view_bundle_entry ent;
+		struct proto_frame frame;
+
+		memset(&bundle, 0, sizeof bundle);
+		memset(&ent, 0, sizeof ent);
+		memset(&frame, 0, sizeof frame);
+		buf.p = entry;
+		buf.n = 0;
+		buf.cap = (uint32_t)sizeof entry;
+		ent.actor_id = observer;
+		ent.kind = (uint16_t)PROTO_VIEW_SNAPSHOT;
+		if (append_snapshot(&buf, &snap, NULL, NULL, NULL, NULL, observer) != 0)
 			return -1;
-		return send_view(fd, PROTO_VIEW_ACTIONS, &actions, (uint32_t)sizeof actions);
+		ent.nbytes = buf.n;
+		bundle.count = 1;
+		frame.magic = PROTO_VIEW_MAGIC;
+		frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+		frame.type = (uint16_t)PROTO_VIEW_BUNDLE;
+		frame.nbytes = (uint32_t)(sizeof bundle + sizeof ent + buf.n);
+		if (write_full(fd, &frame, sizeof frame) != 0 ||
+		    write_full(fd, &bundle, sizeof bundle) != 0 ||
+		    write_full(fd, &ent, sizeof ent) != 0 ||
+		    write_full(fd, entry, buf.n) != 0)
+			return -1;
+		return 0;
 	}
 	image = malloc(game_map_n);
 	if (image == NULL)
@@ -2189,87 +2361,103 @@ static int send_observation(int fd, int slot, uint64_t observer, uint64_t *sent_
 		snap.ruleset_id = 5u;
 	if (chunk.magic == PROTO_MAP5_MAGIC) {
 		const struct proto_map5_tail *mtail = map5_tail(image, &chunk);
-		const struct proto_map5_pub *mpubs;
-		uint32_t i;
 
 		if (mtail->pub_count <= PROTO_MAP5_OBJECT_CAP) {
 			snap.sim_tick = mtail->sim_tick;
 			snap.world_version = mtail->world_version;
-			mpubs = (const struct proto_map5_pub *)(mtail + 1);
-			for (i = 0; i < mtail->pub_count; i++) {
-				if (mpubs[i].account_id == observer) {
-					snap.agent_version = mpubs[i].agent_version;
-					break;
-				}
-			}
 		}
 	}
-	if (emit_roster(fd, slot, objects, chunk.object_count) != 0) {
+	if (send_ruleset5_results(fd, slot, image, &chunk, observer) != 0 ||
+	    emit_roster(fd, slot, objects, chunk.object_count) != 0) {
 		free(image);
 		return -1;
 	}
-	if (slot >= 0 && (uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP &&
-	    conns[slot].registered && conns[slot].caste_id >= 1 &&
-	    conns[slot].admitted_n > 0)
-		legal = conns[slot].admitted[0].actor_id;
-	/* have_base NULL keeps every observation a full snapshot.
-	 * A pointer sends a delta, once a base is held, when the
-	 * publish block says so. The op bytes are not interpreted.
-	 */
-	if (have_base != NULL && *have_base != 0 && chunk.magic == PROTO_MAP5_MAGIC) {
-		const struct proto_map5_publish *block = map5_publish(image, &chunk);
+	if (caste) {
+		uint32_t i;
 
-		if (block->kind == (uint32_t)PROTO_PUBLISH_DELTA) {
-			struct proto_view_delta delta;
-			struct proto_frame frame;
-
-			if (block->reserved != 0 || block->op_bytes > PROTO_DELTA_MAX) {
-				free(image);
-				return -1;
-			}
-			memset(&delta, 0, sizeof delta);
-			memset(&frame, 0, sizeof frame);
-			delta.generation = generation;
-			delta.flags = snap.flags;
-			delta.op_count = block->op_count;
-			delta.ruleset_id = snap.ruleset_id;
-			delta.sim_tick = snap.sim_tick;
-			delta.base_world_version = block->base_world_version;
-			delta.world_version = block->world_version;
-			delta.agent_version = snap.agent_version;
-			frame.magic = PROTO_VIEW_MAGIC;
-			frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
-			frame.type = (uint16_t)PROTO_VIEW_DELTA;
-			frame.nbytes = (uint32_t)sizeof delta + block->op_bytes;
-			if (send_ruleset5_results(fd, slot, image, &chunk, observer) != 0 ||
-			    write_full(fd, &frame, sizeof frame) != 0 ||
-			    write_full(fd, &delta, sizeof delta) != 0 ||
-			    (block->op_bytes != 0 &&
-			     write_full(fd, block->ops, block->op_bytes) != 0)) {
-				free(image);
-				return -1;
-			}
-			*have_base = 1;
-			free(image);
-			return 0;
+		for (i = 0; i < PROTO_ACTOR_CAP; i++) {
+			if (conns[slot].admitted[i].actor_id == 0)
+				continue;
+			actors[nactors++] = conns[slot].admitted[i].actor_id;
 		}
-		if (block->kind != (uint32_t)PROTO_PUBLISH_FULL) {
+	} else if (observer != 0) {
+		actors[nactors++] = observer;
+	}
+	if (have_base != NULL && *have_base != 0 && chunk.magic == PROTO_MAP5_MAGIC) {
+		block = map5_publish(image, &chunk);
+		if (block->kind == (uint32_t)PROTO_PUBLISH_DELTA)
+			use_delta = 1;
+		else if (block->kind != (uint32_t)PROTO_PUBLISH_FULL) {
 			free(image);
 			return -1;
 		}
 	}
-	if (send_ruleset5_results(fd, slot, image, &chunk, observer) != 0 ||
-	    send_view(fd, PROTO_VIEW_SNAPSHOT, &snap, (uint32_t)sizeof snap) != 0 ||
-	    (chunk.cell_count != 0 &&
-	     write_full(fd, cells, (size_t)chunk.cell_count * sizeof *cells) != 0) ||
-	    (chunk.object_count != 0 &&
-	     write_full(fd, objects, (size_t)chunk.object_count * sizeof *objects) != 0) ||
-	    (snap.ruleset_id == 5u && send_name_table(fd, image, &chunk) != 0) ||
-	    (snap.ruleset_id == 5u && send_affords(fd, slot, image, &chunk, observer) != 0) ||
-	    (snap.ruleset_id == 5u && send_cargo(fd, slot, image, &chunk, observer) != 0) ||
-	    send_actions(fd, (const struct proto_map_chunk *)image, legal) != 0) {
-		free(image);
-		return -1;
+	{
+		uint8_t *pack;
+		uint32_t pack_n = 0;
+		uint32_t pack_cap;
+		struct bytebuf buf;
+		struct proto_view_bundle bundle;
+		struct proto_frame frame;
+		uint32_t i;
+
+		pack_cap = (uint32_t)sizeof bundle +
+			   nactors * ((uint32_t)sizeof(struct proto_view_bundle_entry) + COMM_ENTRY_MAX);
+		pack = malloc(pack_cap);
+		if (pack == NULL) {
+			free(image);
+			return -1;
+		}
+		memset(&bundle, 0, sizeof bundle);
+		bundle.generation = generation;
+		bundle.count = nactors;
+		memcpy(pack, &bundle, sizeof bundle);
+		pack_n = (uint32_t)sizeof bundle;
+		for (i = 0; i < nactors; i++) {
+			struct proto_view_bundle_entry ent;
+			uint32_t start;
+
+			memset(&ent, 0, sizeof ent);
+			ent.actor_id = actors[i];
+			ent.kind = (uint16_t)(use_delta ? PROTO_VIEW_DELTA : PROTO_VIEW_SNAPSHOT);
+			snap.agent_version = actor_version(image, &chunk, objects, actors[i]);
+			start = pack_n + (uint32_t)sizeof ent;
+			if (start > pack_cap) {
+				free(pack);
+				free(image);
+				return -1;
+			}
+			buf.p = pack + start;
+			buf.n = 0;
+			buf.cap = pack_cap - start;
+			if (use_delta) {
+				if (append_delta(&buf, block, &snap, actors[i]) != 0) {
+					free(pack);
+					free(image);
+					return -1;
+				}
+			} else if (append_snapshot(&buf, &snap, image, &chunk, cells, objects,
+						   actors[i]) != 0) {
+				free(pack);
+				free(image);
+				return -1;
+			}
+			ent.nbytes = buf.n;
+			memcpy(pack + pack_n, &ent, sizeof ent);
+			pack_n = start + buf.n;
+		}
+		memset(&frame, 0, sizeof frame);
+		frame.magic = PROTO_VIEW_MAGIC;
+		frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+		frame.type = (uint16_t)PROTO_VIEW_BUNDLE;
+		frame.nbytes = pack_n;
+		if (write_full(fd, &frame, sizeof frame) != 0 ||
+		    (pack_n != 0 && write_full(fd, pack, pack_n) != 0)) {
+			free(pack);
+			free(image);
+			return -1;
+		}
+		free(pack);
 	}
 	if (have_base != NULL)
 		*have_base = 1;
@@ -2277,10 +2465,11 @@ static int send_observation(int fd, int slot, uint64_t observer, uint64_t *sent_
 	return 0;
 }
 
-/* Frame nbytes is the actions record. The ids follow, then pad to
- * 4 bytes. Two ids fill 4. Four ids fill 8.
+/* The actions record is inside the snapshot payload. The ids follow,
+ * then pad to 4 bytes. Two ids fill 4. Four ids fill 8.
  */
-static int send_actions(int fd, const struct proto_map_chunk *image, uint64_t observer)
+static int send_actions(struct bytebuf *out, const struct proto_map_chunk *image,
+			uint64_t observer)
 {
 	struct proto_view_actions actions;
 	uint16_t ids[PROTO_VIEW_MAX_ACTIONS];
@@ -2294,18 +2483,18 @@ static int send_actions(int fd, const struct proto_map_chunk *image, uint64_t ob
 		return -1;
 	memset(&actions, 0, sizeof actions);
 	actions.count = count;
-	if (send_view(fd, PROTO_VIEW_ACTIONS, &actions, (uint32_t)sizeof actions) != 0)
+	if (buf_add(out, &actions, sizeof actions) != 0)
 		return -1;
 	if (count == 0)
 		return 0;
 	id_bytes = (size_t)count * sizeof(uint16_t);
-	if (write_full(fd, ids, id_bytes) != 0)
+	if (buf_add(out, ids, id_bytes) != 0)
 		return -1;
 	pad = (4u - (id_bytes % 4u)) % 4u;
 	if (pad != 0) {
 		unsigned char zeros[4] = {0};
 
-		if (write_full(fd, zeros, pad) != 0)
+		if (buf_add(out, zeros, pad) != 0)
 			return -1;
 	}
 	return 0;
@@ -2358,28 +2547,75 @@ static int send_reject(int fd, uint16_t reason, uint32_t action_id,
 	return send_view(fd, PROTO_VIEW_REJECT, &body, (uint32_t)sizeof body);
 }
 
-/* 0 queued. 1 the queue is full and dropped was incremented. -1 the
- * lock could not be taken. The caller sends no success record.
- * actor_id is the authenticated account, except an admitted unit
- * command and a caste capability, which use that unit actor id.
- * reserved1 stays 0 except
- * SPAWNUNIT, which carries the owner agent account. Session mutex
- * and work_mu are not held together.
+/* ENTER and LEAVE are posted by this process. A second client
+ * command is busy. A leave is not.
  */
-static int enqueue_command(uint32_t session_index, const struct proto_action *in,
-			   uint64_t actor_id, const struct proto_enter *enter,
-			   const uint8_t *cap, uint32_t cap_n, uint32_t *seq_out)
+static int flight_checked(uint16_t action_id)
 {
-	struct proto_control_session *session;
+	return action_id != (uint16_t)PROTO_ACTION_ENTER &&
+	       action_id != (uint16_t)PROTO_ACTION_LEAVE;
+}
+
+static int ring_holds_actor(const struct proto_action_queue *queue, uint64_t actor_id)
+{
+	uint32_t n = queue->write_index - queue->read_index;
+	uint32_t i;
+
+	for (i = 0; i < n && i < PROTO_QUEUE_CAP; i++) {
+		const struct proto_action *slot =
+			&queue->slot[(queue->read_index + i) % PROTO_QUEUE_CAP];
+
+		if (slot->actor_id == actor_id)
+			return 1;
+	}
+	return 0;
+}
+
+/* A free annex is one no still-queued capability names in reserved1. */
+static int annex_named(const struct proto_action_queue *queue, uint32_t index)
+{
+	uint32_t n = queue->write_index - queue->read_index;
+	uint32_t i;
+
+	for (i = 0; i < n && i < PROTO_QUEUE_CAP; i++) {
+		const struct proto_action *slot =
+			&queue->slot[(queue->read_index + i) % PROTO_QUEUE_CAP];
+
+		if (slot->action_id == (uint16_t)PROTO_ACTION_CAPABILITY &&
+		    slot->reserved1 == index)
+			return 1;
+	}
+	return 0;
+}
+
+static int annex_pick(const struct proto_action_queue *queue)
+{
+	uint32_t i;
+
+	for (i = 0; i < PROTO_ACTOR_CAP; i++) {
+		if (!annex_named(queue, i))
+			return (int)i;
+	}
+	return -1;
+}
+
+/* Caller holds session->mu. Does not signal work_pending.
+ * 0 queued. 1 the ring is full and dropped was incremented.
+ * 2 that actor already has a command in the ring. -1 the capability
+ * bytes are bad. The annex is written before write_index moves.
+ */
+static int enqueue_locked(struct proto_control_session *session,
+			  const struct proto_action *in, uint64_t actor_id,
+			  const struct proto_enter *enter, const uint8_t *cap,
+			  uint32_t cap_n, uint32_t *seq_out)
+{
 	struct proto_action_queue *queue;
 	struct proto_action slot;
 	uint32_t used;
 	uint32_t seq;
 	uint32_t spawn_owner = 0;
+	int annex = -1;
 
-	if (control_region == NULL || session_index >= PROTO_CONTROL_REGION_SESSION_CAP)
-		return -1;
-	session = &control_region->session[session_index];
 	queue = &session->queue;
 	if (in->action_id == (uint16_t)PROTO_ACTION_SPAWNUNIT)
 		spawn_owner = in->reserved1;
@@ -2388,46 +2624,86 @@ static int enqueue_command(uint32_t session_index, const struct proto_action *in
 	slot.reserved1 = 0;
 	if (slot.action_id == (uint16_t)PROTO_ACTION_SPAWNUNIT)
 		slot.reserved1 = spawn_owner;
-	if (pthread_mutex_lock(&session->mu) != 0)
-		return -1;
 	used = queue->write_index - queue->read_index;
 	if (used >= PROTO_QUEUE_CAP) {
 		queue->dropped++;
-		pthread_mutex_unlock(&session->mu);
 		return 1;
 	}
-	if (slot.action_id == (uint16_t)PROTO_ACTION_CAPABILITY &&
-	    !proto_capability_bytes_ok(cap, cap_n)) {
-		pthread_mutex_unlock(&session->mu);
-		return -1;
+	if (flight_checked(slot.action_id) && actor_id != 0 &&
+	    ring_holds_actor(queue, actor_id))
+		return 2;
+	if (slot.action_id == (uint16_t)PROTO_ACTION_CAPABILITY) {
+		if (!proto_capability_bytes_ok(cap, cap_n))
+			return -1;
+		annex = annex_pick(queue);
+		if (annex < 0) {
+			queue->dropped++;
+			return 1;
+		}
+		slot.reserved1 = (uint32_t)annex;
 	}
 	seq = queue->write_index + 1u;
 	slot.seq = seq;
-	/* The annex is visible with the ENTER slot. A later command
-	 * passes NULL and leaves the previous annex alone.
+	/* The enter annex is visible with the ENTER slot. A later
+	 * command passes NULL and leaves that annex alone.
 	 * A capability marker writes its annex before write_index.
-	 * A binary command does not touch that annex.
+	 * A binary command does not touch a capability annex.
 	 */
 	if (enter != NULL && slot.action_id == (uint16_t)PROTO_ACTION_ENTER)
 		session->enter = *enter;
-	if (slot.action_id == (uint16_t)PROTO_ACTION_CAPABILITY) {
-		memset(&session->capability, 0, sizeof session->capability);
-		session->capability.nbytes = cap_n;
-		memcpy(session->capability.bytes, cap, cap_n);
+	if (annex >= 0) {
+		struct proto_capability *dst = &session->capability[annex];
+
+		memset(dst, 0, sizeof *dst);
+		dst->nbytes = cap_n;
+		memcpy(dst->bytes, cap, cap_n);
 	}
 	queue->slot[queue->write_index % PROTO_QUEUE_CAP] = slot;
 	queue->write_index = seq;
 	queue->session_id = actor_id;
 	pthread_cond_signal(&session->data);
-	pthread_mutex_unlock(&session->mu);
-
-	while (pthread_mutex_lock(&control_region->work_mu) != 0)
-		continue;
-	control_region->work_pending++;
-	pthread_cond_signal(&control_region->work_cv);
-	pthread_mutex_unlock(&control_region->work_mu);
 	if (seq_out != NULL)
 		*seq_out = seq;
+	return 0;
+}
+
+static void signal_work(uint32_t n)
+{
+	if (n == 0 || control_region == NULL)
+		return;
+	while (pthread_mutex_lock(&control_region->work_mu) != 0)
+		continue;
+	control_region->work_pending += n;
+	pthread_cond_signal(&control_region->work_cv);
+	pthread_mutex_unlock(&control_region->work_mu);
+}
+
+/* 0 queued. 1 the queue is full and dropped was incremented. 2 the
+ * actor is busy. -1 the lock could not be taken or the bytes are
+ * bad. The caller sends no success record. actor_id is the
+ * authenticated account, except an admitted unit command and a
+ * caste capability, which use that unit actor id. reserved1 stays
+ * 0 except SPAWNUNIT, which carries the owner agent account, and
+ * CAPABILITY, which carries the annex index. Session mutex and
+ * work_mu are not held together.
+ */
+static int enqueue_command(uint32_t session_index, const struct proto_action *in,
+			   uint64_t actor_id, const struct proto_enter *enter,
+			   const uint8_t *cap, uint32_t cap_n, uint32_t *seq_out)
+{
+	struct proto_control_session *session;
+	int queued;
+
+	if (control_region == NULL || session_index >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return -1;
+	session = &control_region->session[session_index];
+	if (pthread_mutex_lock(&session->mu) != 0)
+		return -1;
+	queued = enqueue_locked(session, in, actor_id, enter, cap, cap_n, seq_out);
+	pthread_mutex_unlock(&session->mu);
+	if (queued != 0)
+		return queued;
+	signal_work(1);
 	return 0;
 }
 
@@ -2568,12 +2844,14 @@ static void drain_say_fd(int efd)
 	}
 }
 
-/* TAKE_CLOSED: the client closed. TAKE_QUEUED: one slot was taken.
- * TAKE_REFUSED: NOT_ALLOWED was sent and the queue is unchanged.
+/* TAKE_CLOSED: the client closed. TAKE_QUEUED: one slot was taken,
+ * or at least one entry of a command bundle. TAKE_REFUSED:
+ * NOT_ALLOWED or BUSY was sent and nothing was queued.
  * TAKE_HEARTBEAT: an empty activity frame. It is not queued.
  * TAKE_SAY: one spoken line was stored. It is not queued.
- * -1 ends the connection. A bad frame or a full queue does that
- * after the rejection is written, when the write succeeds.
+ * -1 ends the connection. A bad frame or a full queue with nothing
+ * queued does that after the rejection is written, when the write
+ * succeeds. BUSY leaves the socket up.
  */
 static int sender_is_master(int slot);
 
@@ -2683,6 +2961,176 @@ static int gm_exchange(const struct proto_gm_admin *req, struct proto_gm_reply *
 	return 0;
 }
 
+/* Header plus sixteen entries, each a command entry and a sexp. */
+#define COMM_COMMANDS_MAX \
+	((uint32_t)sizeof(struct proto_view_commands) + \
+	 PROTO_ACTOR_CAP * ((uint32_t)sizeof(struct proto_view_command_entry) + \
+			    PROTO_CAPABILITY_MAX))
+
+/* The frame header is already consumed. Every accepted entry is
+ * queued under one session lock, then work_pending grows once.
+ * A busy or unadmitted entry is rejected and the others still queue.
+ */
+static int take_commands(int fd, uint32_t session, uint32_t nbytes, uint32_t *seq_out)
+{
+	struct proto_view_commands hdr;
+	struct proto_action marker;
+	uint8_t *raw;
+	uint32_t off;
+	uint32_t i;
+	uint32_t accepted = 0;
+	uint32_t last_seq = 0;
+	int blocked = 0;
+	int saw_full = 0;
+	enum { ROW_READY = 0, ROW_DENIED = 1, ROW_BUSY = 2, ROW_FULL = 3, ROW_BAD = 4 };
+	struct {
+		struct proto_action marker;
+		const uint8_t *text;
+		uint32_t text_n;
+		int status;
+	} row[PROTO_ACTOR_CAP];
+
+	memset(&marker, 0, sizeof marker);
+	marker.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
+	if (nbytes < (uint32_t)sizeof hdr || nbytes > COMM_COMMANDS_MAX) {
+		send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, marker.action_id, &marker);
+		return -1;
+	}
+	raw = malloc(nbytes);
+	if (raw == NULL) {
+		send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, marker.action_id, &marker);
+		return -1;
+	}
+	if (read_full(fd, raw, nbytes) != 0) {
+		free(raw);
+		send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, marker.action_id, &marker);
+		return -1;
+	}
+	memset(&hdr, 0, sizeof hdr);
+	memcpy(&hdr, raw, sizeof hdr);
+	if (hdr.reserved != 0 || hdr.count == 0 || hdr.count > PROTO_ACTOR_CAP) {
+		free(raw);
+		send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, marker.action_id, &marker);
+		return -1;
+	}
+	if (session >= PROTO_CONTROL_REGION_SESSION_CAP || !conns[session].agent ||
+	    !conns[session].registered || conns[session].caste_id < 1) {
+		free(raw);
+		if (send_reject(fd, PROTO_VIEW_REJECT_NOT_ALLOWED, marker.action_id, &marker) != 0)
+			return -1;
+		return TAKE_REFUSED;
+	}
+	off = (uint32_t)sizeof hdr;
+	memset(row, 0, sizeof row);
+	for (i = 0; i < hdr.count; i++) {
+		struct proto_view_command_entry entry;
+
+		if (off + (uint32_t)sizeof entry > nbytes) {
+			free(raw);
+			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, marker.action_id, &marker);
+			return -1;
+		}
+		memset(&entry, 0, sizeof entry);
+		memcpy(&entry, raw + off, sizeof entry);
+		off += (uint32_t)sizeof entry;
+		if (entry.reserved != 0 ||
+		    entry.header.magic != PROTO_CAPABILITY_ACTOR_MAGIC ||
+		    entry.header.reserved != 0 ||
+		    entry.nbytes == 0 || entry.nbytes > PROTO_CAPABILITY_MAX ||
+		    off + entry.nbytes > nbytes ||
+		    !proto_capability_bytes_ok(raw + off, entry.nbytes)) {
+			free(raw);
+			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, marker.action_id, &marker);
+			return -1;
+		}
+		row[i].marker.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
+		row[i].marker.actor_id = entry.header.actor_id;
+		row[i].text = raw + off;
+		row[i].text_n = entry.nbytes;
+		off += entry.nbytes;
+		if (entry.header.actor_id == 0 ||
+		    !admitted_actor((int)session, entry.header.actor_id))
+			row[i].status = ROW_DENIED;
+	}
+	if (off != nbytes) {
+		free(raw);
+		send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, marker.action_id, &marker);
+		return -1;
+	}
+	if (control_region == NULL) {
+		free(raw);
+		return -1;
+	}
+	{
+		struct proto_control_session *sess = &control_region->session[session];
+
+		if (pthread_mutex_lock(&sess->mu) != 0) {
+			free(raw);
+			return -1;
+		}
+		for (i = 0; i < hdr.count; i++) {
+			uint32_t seq = 0;
+			int rc;
+
+			if (row[i].status != ROW_READY)
+				continue;
+			if (blocked) {
+				row[i].status = ROW_FULL;
+				saw_full = 1;
+				continue;
+			}
+			rc = enqueue_locked(sess, &row[i].marker, row[i].marker.actor_id,
+					    NULL, row[i].text, row[i].text_n, &seq);
+			if (rc == 0) {
+				accepted++;
+				last_seq = seq;
+			} else if (rc == 2)
+				row[i].status = ROW_BUSY;
+			else if (rc == 1) {
+				row[i].status = ROW_FULL;
+				saw_full = 1;
+				blocked = 1;
+			} else {
+				row[i].status = ROW_BAD;
+				blocked = 1;
+			}
+		}
+		pthread_mutex_unlock(&sess->mu);
+	}
+	signal_work(accepted);
+	for (i = 0; i < hdr.count; i++) {
+		uint16_t reason = 0;
+
+		if (row[i].status == ROW_DENIED)
+			reason = (uint16_t)PROTO_VIEW_REJECT_NOT_ALLOWED;
+		else if (row[i].status == ROW_BUSY)
+			reason = (uint16_t)PROTO_VIEW_REJECT_BUSY;
+		else if (row[i].status == ROW_FULL)
+			reason = (uint16_t)PROTO_VIEW_REJECT_QUEUE_FULL;
+		else if (row[i].status == ROW_BAD)
+			reason = (uint16_t)PROTO_VIEW_REJECT_BAD_FIELD;
+		else
+			continue;
+		if (send_reject(fd, reason, row[i].marker.action_id, &row[i].marker) != 0) {
+			free(raw);
+			return -1;
+		}
+	}
+	free(raw);
+	if (accepted > 0) {
+		if (seq_out != NULL)
+			*seq_out = last_seq;
+		return TAKE_QUEUED;
+	}
+	for (i = 0; i < hdr.count; i++) {
+		if (row[i].status == ROW_BAD)
+			return -1;
+	}
+	if (saw_full)
+		return -1;
+	return TAKE_REFUSED;
+}
+
 static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_out)
 {
 	struct proto_frame frame;
@@ -2750,6 +3198,8 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 			return -1;
 		return TAKE_GM;
 	}
+	if (frame.type == PROTO_VIEW_COMMANDS)
+		return take_commands(fd, session, frame.nbytes, seq_out);
 	if (frame.type == PROTO_VIEW_CAPABILITY) {
 		uint8_t raw[PROTO_CAPABILITY_ACTOR_HEADER + PROTO_CAPABILITY_MAX];
 		struct proto_action marker;
@@ -2812,6 +3262,11 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 			send_reject(fd, PROTO_VIEW_REJECT_QUEUE_FULL, marker.action_id, &marker);
 			return -1;
 		}
+		if (queued == 2) {
+			if (send_reject(fd, PROTO_VIEW_REJECT_BUSY, marker.action_id, &marker) != 0)
+				return -1;
+			return TAKE_REFUSED;
+		}
 		if (queued != 0)
 			return -1;
 		return TAKE_QUEUED;
@@ -2866,6 +3321,11 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 	if (queued == 1) {
 		send_reject(fd, PROTO_VIEW_REJECT_QUEUE_FULL, cmd.action.action_id, &cmd.action);
 		return -1;
+	}
+	if (queued == 2) {
+		if (send_reject(fd, PROTO_VIEW_REJECT_BUSY, cmd.action.action_id, &cmd.action) != 0)
+			return -1;
+		return TAKE_REFUSED;
 	}
 	if (queued != 0)
 		return -1;
@@ -2968,6 +3428,7 @@ static int claim_slot(int fd, const struct job_result *result)
 		conns[i].registered = 0;
 		conns[i].owner_account = 0;
 		conns[i].admitted_n = 0;
+		memset(conns[i].admitted, 0, sizeof conns[i].admitted);
 		if (result->roster_n > 0 && result->roster_n <= COMM_ROSTER_CAP) {
 			conns[i].roster_n = result->roster_n;
 			memcpy(conns[i].roster, result->roster,
@@ -3005,6 +3466,7 @@ static void release_slot(int slot)
 		conns[slot].registered = 0;
 		conns[slot].owner_account = 0;
 		conns[slot].admitted_n = 0;
+		memset(conns[slot].admitted, 0, sizeof conns[slot].admitted);
 	}
 	pthread_mutex_unlock(&conn_mu);
 }
@@ -3337,13 +3799,12 @@ static void handle_client(int fd)
 			result.account_id);
 		return;
 	}
-	/* A player client ignores a delta and asks for a full snapshot.
-	 * That full is the next tick, and the world thread sleeps until
-	 * the next command, so the map would skip this generation.
-	 * Keep every player observation a full snapshot. Agents still
-	 * follow the publish block.
+	/* Both sockets follow the publish block. have_base starts at 0,
+	 * so the first observation is a full snapshot of the current
+	 * front. A later observation is a delta when the block says so.
+	 * A failed apply asks for a snapshot on the next publish.
 	 */
-	view_base = result.agent ? &have_base : NULL;
+	view_base = &have_base;
 	tv.tv_sec = 0;
 	tv.tv_usec = 0;
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
