@@ -17,7 +17,7 @@ A type 2 login does not `ENTER`. The session account is not a unit. Player login
 - `actor_id` on a unit is `PROTO_UNIT_ACTOR_BASE` (`1<<33`) plus the object id. It is 1:1 with a body and is not the session account.
 - Birth and death are `PROTO_VIEW_ROSTER` (type 16, 24 bytes): `uint32 op` (1 birth, 2 death), `uint32 reserved` = 0, `uint64 actor_id`, `uint64 object_id`. Communication writes them from the published objects of this `caste_id` before the snapshot or delta. The simulation does not open a socket to the worker.
 - `spawnunit` is `PROTO_ACTION_SPAWNUNIT` (20), a game-master view command. No registered socket for that caste, and the simulation never sees the action. The simulation checks the cell with the same enterable-cell rule as `CREATE`.
-- The world snapshot stays the whole map. Results, affordances, and cargo for a unit go only to the socket that admitted that actor.
+- A Ruleset 6 observation sends that actor's centered 9×9, not the whole world. Results, affordances, and cargo for a unit go only to the socket that admitted that actor.
 - An inbound command on an agent socket keeps the unit `actor_id` only when that id was admitted. Otherwise it is refused. A player command stays stamped with the session account.
 
 ## Errors
