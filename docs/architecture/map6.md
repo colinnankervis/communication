@@ -25,15 +25,23 @@ Every 9×9 built for an actor of this login is merged by world coordinate, then 
 
 A system-channel request (`PROTO_VIEW_MAP_REQUEST`, no actor_id) is answered from this image. Each frame is one slice of at most `PROTO_VIEW_MAX_CELLS` cells, with that slice's origin. `PROTO_VIEW_MORE` is set on every frame except the last. Objects travel with the slice that contains them. A request that names the current `world_gen` and a base watermark is one delta of newer cells and objects, or the chunked image when the ops would pass `PROTO_DELTA_MAX` or the base does not match. A clear flag consumes a well-formed request and sends no frames.
 
-The team-membership SELECT runs at login for both flag values. The row is discarded. This phase does not publish or receive.
+The team-membership SELECT runs at login for both flag values.
 
 ## Phase 3 pub/sub (not built)
 
+Two rings per game are shared by all teams (created by the master).
+
 If belief_map flag is set and the login is a team member:
-- after local merge, publish the viewport to the team channel,
-- on receipt of a teammate viewport, merge it into the local belief map.
-Flag clear: ignore map traffic (other bus messages still possible).
+- after local merge, publish the viewport (with team_id) to the comm→message ring,
+- on receipt of a teammate viewport from the message→comm ring, merge it into the local belief map.
+
+Flag clear: ignore map traffic.
+
 This process remains the sole writer of its local belief map. The message process stores no map.
+
+If a live session’s team is deleted or its membership row vanishes, write an error and force the disconnect.
+
+A login may belong to at most one team.
 
 ## Persistence
 
