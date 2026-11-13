@@ -6,9 +6,9 @@ Current. The extract is `map6.md` in this directory.
 
 ## Phase 2
 
-Not built. The next map cut is `map6.md` in this directory. One belief map per player and per instantiated caste, under `comm/players` and `comm/agents`.
+Built. One belief map per login. The file, the merge, and the system-channel reply are `map6.md` in this directory.
 
-The membership test in this phase returns false. A placeholder shared-map handle and enqueue point stay unused. Team tables are `message/docs/architecture/team-maps.md`.
+The membership SELECT runs at login and the row is discarded. This phase does not publish or receive. Team tables are `message/docs/architecture/team-maps.md`.
 
 ## Phase 3
 
