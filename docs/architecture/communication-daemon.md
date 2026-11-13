@@ -21,8 +21,8 @@ Spawn
 `--control-fd` is the control region, fd 4. This version passes one
 `--map-fd`, the map memfd on fd 5, because the listener is fd 6.
 `--supervisor-fd` is the unix socket back to the master, fd 3.
-`--config` is the game config. This daemon reads `ruleset_name`
-from it and does not read the other keys. The parent sets this
+`--config` is the game config. This daemon reads `ruleset_name`,
+`flush`, and `root_store_location` from it. The parent sets this
 process's working directory to `<game>/comm` before it runs.
 `/etc/gamed/communication.cnf`
 is described in `docs/etc-gamed.txt`.
@@ -72,24 +72,25 @@ daemon hashes the 32 raw key bytes with SHA-256 and compares the
 game's active-player table. A non-expiring row, or a row with no
 expiry, is a denial. It re-reads the role from `core` and attaches
 the role it found. The client does not name a database or a role.
-Before the connection row, it reads `player_profile` for that
-user. A missing row is a successful login with an empty HELLO name
-and an empty spawn string. A database error on that read is a
+Before the connection row, it reads `player_profile.display_name`
+for that user. A missing row is a successful login with an empty
+HELLO name. `spawn_len` stays 0, and the simulation uses its first
+enterable cell. A database error on that read is a
 denial and does not write the connection. On success it logs the
 connection with `user_id` set and `agent_id` null. There is no
-`family_id`.
+`family_id`. The belief-map flag is read with that profile. HELLO
+still sends the display name. A player belief directory is
+`core.users.username`. The path is in map6.md.
 One account has one live socket. A second login
 for that account is closed and logged as disconnect_second_login.
 The display name is copied only when it is a letter followed by
 letters, digits, or underscore, at most 32 bytes. Anything else
-leaves the HELLO name empty and the login still succeeds. The
-spawn string is copied when it is 1 to 64 bytes of printable
-ASCII. A bad spawn leaves the length 0.
+leaves the HELLO name empty and the login still succeeds.
 
 An agent login looks up the same hash in this game's `agent`
 table. It skips every expiry check. On a match it reads
-`agent_profile` for that agent before it logs the connection.
-A missing profile uses `agent.agent_name` and an empty spawn.
+`agent_profile.agent_name` for that agent before it logs the connection.
+A missing profile uses `agent.agent_name`. `spawn_len` stays 0.
 A database error on that read is a denial and does not write the
 connection. The connection row has `user_id` null and `agent_id`
 set to the table id. The session account id is

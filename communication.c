@@ -13,7 +13,9 @@
  * thread is the only one that holds the database connection. On
  * success a player login asks the simulation to place that account's
  * object, then this process sends one view HELLO, one snapshot, and
- * one actions message. An agent does not ENTER. It still receives
+ * one actions message. A ruleset6 login whose belief_map flag is set
+ * also receives an account frame and keeps a belief map. A clear
+ * flag does not. An agent does not ENTER. It still receives
  * HELLO and the snapshot. send_observation already
  * copies the map when the account has no body. entered stays 0, so
  * the socket close does not post LEAVE. An agent uses the same view
@@ -30,8 +32,8 @@
  * unit go only to that socket. PROTO_ACTION_SPAWNUNIT is queued only
  * when a socket is registered for the caste, with reserved1 set to
  * that socket's agent account. The counted name on
- * HELLO is the display name. A player ENTER carries the optional
- * spawn string. roster_n stays 0. On failure it writes a denial and
+ * HELLO is the display name. A player ENTER leaves the spawn
+ * length 0. roster_n stays 0. On failure it writes a denial and
  * closes, and one stderr line names the peer and the check that
  * failed. The key and the hash are not on that line. A denial
  * before a match leaves user_id and agent_id null. There is no
@@ -112,6 +114,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "belief.h"
+
 _Static_assert(sizeof(struct proto_frame) == 16, "proto_frame");
 _Static_assert(sizeof(struct proto_login_key) == 32, "login key");
 _Static_assert(sizeof(struct proto_view_hello) == 104, "view hello");
@@ -133,7 +137,8 @@ enum {
 	TAKE_REFUSED = 2,
 	TAKE_HEARTBEAT = 3,
 	TAKE_SAY = 4,
-	TAKE_GM = 5
+	TAKE_GM = 5,
+	TAKE_MAP = 6
 };
 
 enum {
@@ -212,16 +217,24 @@ struct job_result {
 	uint16_t identity_kind;
 	uint64_t expires_unix;
 	uint8_t name_len;
+	uint8_t store_len;
 	uint8_t spawn_len;
 	uint8_t roster_n;
 	char display_name[PROTO_USERNAME_MAX + 1u];
+	/* Player belief directory. core.users.username, not the display name. */
+	char store_name[PROTO_USERNAME_MAX + 1u];
 	char spawn[64];
+	uint8_t belief_map;
+	uint8_t login_type;
+	uint64_t login_id;
 	struct comm_member roster[COMM_ROSTER_CAP];
 	/* Set when accept is 0. A string literal. Never a key or a hash. */
 	const char *reason;
 };
 
 static const char *game_database;
+static int belief_flush_on;
+static char belief_store[256];
 static uint64_t catalog_id;
 static const struct sim_ruleset *ruleset;
 static const struct proto_map_chunk *game_map;
@@ -804,24 +817,6 @@ static int name_ok(const char *text, unsigned long len)
 	return 1;
 }
 
-/* A spawn string is optional. Printable ASCII, 1..64 bytes.
- * Anything else leaves the length at 0 so login still succeeds.
- */
-static int spawn_ok(const char *text, unsigned long len)
-{
-	unsigned long i;
-
-	if (text == NULL || len == 0 || len > 64)
-		return 0;
-	for (i = 0; i < len; i++) {
-		unsigned char c = (unsigned char)text[i];
-
-		if (c < 32 || c > 126)
-			return 0;
-	}
-	return 1;
-}
-
 static void take_name(struct job_result *result, const char *text,
 		      unsigned long len, int is_null)
 {
@@ -833,31 +828,72 @@ static void take_name(struct job_result *result, const char *text,
 	result->name_len = (uint8_t)len;
 }
 
-static void take_spawn(struct job_result *result, const char *text,
-		       unsigned long len, int is_null)
+/* The player belief directory is core.users.username.
+ * The display name stays the HELLO name and is not the path.
+ * A missing grant or a name that cannot be a path leaves the store name empty.
+ * Login continues either way.
+ */
+static void fill_login_name(MYSQL *db, uint64_t user_id, struct job_result *result)
 {
-	memset(result->spawn, 0, sizeof result->spawn);
-	result->spawn_len = 0;
-	if (is_null || !spawn_ok(text, len))
+	static const char sql[] = "SELECT username FROM core.users WHERE id = ?";
+	MYSQL_STMT *st;
+	MYSQL_BIND in;
+	MYSQL_BIND out;
+	char name[33];
+	unsigned long name_len = 0;
+	char name_null = 0;
+	int fetch;
+
+	st = mysql_stmt_init(db);
+	if (st == NULL)
 		return;
-	memcpy(result->spawn, text, len);
-	result->spawn_len = (uint8_t)len;
+	if (mysql_stmt_prepare(st, sql, (unsigned long)(sizeof sql - 1u)) != 0) {
+		note("belief name: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return;
+	}
+	memset(&in, 0, sizeof in);
+	in.buffer_type = MYSQL_TYPE_LONGLONG;
+	in.buffer = &user_id;
+	in.is_unsigned = 1;
+	memset(&out, 0, sizeof out);
+	memset(name, 0, sizeof name);
+	out.buffer_type = MYSQL_TYPE_STRING;
+	out.buffer = name;
+	out.buffer_length = sizeof name;
+	out.length = &name_len;
+	out.is_null = &name_null;
+	if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_bind_result(st, &out) != 0 ||
+	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
+		note("belief name: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return;
+	}
+	fetch = mysql_stmt_fetch(st);
+	mysql_stmt_close(st);
+	if (fetch != 0 && fetch != MYSQL_DATA_TRUNCATED)
+		return;
+	memset(result->store_name, 0, sizeof result->store_name);
+	result->store_len = 0;
+	if (name_null || !name_ok(name, name_len))
+		return;
+	memcpy(result->store_name, name, name_len);
+	result->store_len = (uint8_t)name_len;
 }
 
 /* 0 when the profile was applied, including a missing row.
- * -1 on a database error. A missing row leaves the name and the
- * spawn empty. A bad name or a bad spawn does not fail the login.
+ * -1 on a database error. A missing row leaves the name empty.
+ * A bad name does not fail the login. spawn_len stays 0.
  */
 static int load_player_profile(MYSQL *db, uint64_t user_id, struct job_result *result)
 {
 	MYSQL_STMT *st;
 	char sql[256];
 	char name[33];
-	char spawn[65];
 	unsigned long name_len = 0;
-	unsigned long spawn_len = 0;
 	char name_null = 0;
-	char spawn_null = 0;
+	unsigned char flag = 0;
+	char flag_null = 0;
 	MYSQL_BIND in;
 	MYSQL_BIND out[2];
 	int fetch;
@@ -865,8 +901,7 @@ static int load_player_profile(MYSQL *db, uint64_t user_id, struct job_result *r
 
 	result->identity_kind = (uint16_t)PROTO_IDENTITY_PLAYER;
 	n = snprintf(sql, sizeof sql,
-		"SELECT display_name, spawn_location FROM `%s`.player_profile "
-		"WHERE user_id = ?",
+		"SELECT display_name, belief_map FROM `%s`.player_profile WHERE user_id = ?",
 		game_database);
 	if (n < 0 || (size_t)n >= sizeof sql)
 		return -1;
@@ -884,17 +919,15 @@ static int load_player_profile(MYSQL *db, uint64_t user_id, struct job_result *r
 	in.is_unsigned = 1;
 	memset(out, 0, sizeof out);
 	memset(name, 0, sizeof name);
-	memset(spawn, 0, sizeof spawn);
 	out[0].buffer_type = MYSQL_TYPE_STRING;
 	out[0].buffer = name;
 	out[0].buffer_length = sizeof name;
 	out[0].length = &name_len;
 	out[0].is_null = &name_null;
-	out[1].buffer_type = MYSQL_TYPE_STRING;
-	out[1].buffer = spawn;
-	out[1].buffer_length = sizeof spawn;
-	out[1].length = &spawn_len;
-	out[1].is_null = &spawn_null;
+	out[1].buffer_type = MYSQL_TYPE_TINY;
+	out[1].buffer = &flag;
+	out[1].is_unsigned = 1;
+	out[1].is_null = &flag_null;
 	if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_bind_result(st, out) != 0 ||
 	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
 		note("login: errno %d\n", mysql_stmt_errno(st));
@@ -913,7 +946,10 @@ static int load_player_profile(MYSQL *db, uint64_t user_id, struct job_result *r
 	if (fetch != 0 && fetch != MYSQL_DATA_TRUNCATED)
 		return -1;
 	take_name(result, name, name_len, name_null);
-	take_spawn(result, spawn, spawn_len, spawn_null);
+	if (!flag_null && flag == 1)
+		result->belief_map = 1;
+	if (result->belief_map == 1)
+		fill_login_name(db, user_id, result);
 	return 0;
 }
 
@@ -925,11 +961,10 @@ static int load_agent_profile(MYSQL *db, uint64_t agent_id, struct job_result *r
 	MYSQL_STMT *st;
 	char sql[256];
 	char name[33];
-	char spawn[65];
 	unsigned long name_len = 0;
-	unsigned long spawn_len = 0;
 	char name_null = 0;
-	char spawn_null = 0;
+	unsigned char flag = 0;
+	char flag_null = 0;
 	MYSQL_BIND in;
 	MYSQL_BIND out[2];
 	int fetch;
@@ -937,8 +972,7 @@ static int load_agent_profile(MYSQL *db, uint64_t agent_id, struct job_result *r
 
 	result->identity_kind = (uint16_t)PROTO_IDENTITY_AGENT;
 	n = snprintf(sql, sizeof sql,
-		"SELECT agent_name, spawn_location FROM `%s`.agent_profile "
-		"WHERE agent_id = ?",
+		"SELECT agent_name, belief_map FROM `%s`.agent_profile WHERE agent_id = ?",
 		game_database);
 	if (n < 0 || (size_t)n >= sizeof sql)
 		return -1;
@@ -956,17 +990,15 @@ static int load_agent_profile(MYSQL *db, uint64_t agent_id, struct job_result *r
 	in.is_unsigned = 1;
 	memset(out, 0, sizeof out);
 	memset(name, 0, sizeof name);
-	memset(spawn, 0, sizeof spawn);
 	out[0].buffer_type = MYSQL_TYPE_STRING;
 	out[0].buffer = name;
 	out[0].buffer_length = sizeof name;
 	out[0].length = &name_len;
 	out[0].is_null = &name_null;
-	out[1].buffer_type = MYSQL_TYPE_STRING;
-	out[1].buffer = spawn;
-	out[1].buffer_length = sizeof spawn;
-	out[1].length = &spawn_len;
-	out[1].is_null = &spawn_null;
+	out[1].buffer_type = MYSQL_TYPE_TINY;
+	out[1].buffer = &flag;
+	out[1].is_unsigned = 1;
+	out[1].is_null = &flag_null;
 	if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_bind_result(st, out) != 0 ||
 	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
 		note("login: errno %d\n", mysql_stmt_errno(st));
@@ -985,8 +1017,64 @@ static int load_agent_profile(MYSQL *db, uint64_t agent_id, struct job_result *r
 	if (fetch != 0 && fetch != MYSQL_DATA_TRUNCATED)
 		return -1;
 	take_name(result, name, name_len, name_null);
-	take_spawn(result, spawn, spawn_len, spawn_null);
+	if (!flag_null && flag == 1)
+		result->belief_map = 1;
 	return 0;
+}
+
+/* The row is discarded. This phase does not publish or receive. */
+static void discard_team(MYSQL *db, uint8_t login_type, uint64_t login_id)
+{
+	MYSQL_STMT *st;
+	char sql[256];
+	MYSQL_BIND in[2];
+	MYSQL_BIND out;
+	unsigned char one = 0;
+	char one_null = 0;
+	int fetch;
+	int n;
+
+	n = snprintf(sql, sizeof sql,
+		"SELECT 1 FROM `%s`.team_member WHERE login_type = ? AND login_id = ? LIMIT 1",
+		game_database);
+	if (n < 0 || (size_t)n >= sizeof sql) {
+		note("team membership: sql\n");
+		return;
+	}
+	st = mysql_stmt_init(db);
+	if (st == NULL) {
+		note("team membership: sql\n");
+		return;
+	}
+	if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0) {
+		note("team membership: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return;
+	}
+	memset(in, 0, sizeof in);
+	in[0].buffer_type = MYSQL_TYPE_TINY;
+	in[0].buffer = &login_type;
+	in[0].is_unsigned = 1;
+	in[1].buffer_type = MYSQL_TYPE_LONGLONG;
+	in[1].buffer = &login_id;
+	in[1].is_unsigned = 1;
+	memset(&out, 0, sizeof out);
+	out.buffer_type = MYSQL_TYPE_TINY;
+	out.buffer = &one;
+	out.is_unsigned = 1;
+	out.is_null = &one_null;
+	if (mysql_stmt_bind_param(st, in) != 0 || mysql_stmt_bind_result(st, &out) != 0 ||
+	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
+		note("team membership: errno %d\n", mysql_stmt_errno(st));
+		mysql_stmt_close(st);
+		return;
+	}
+	fetch = mysql_stmt_fetch(st);
+	if (fetch == 1)
+		note("team membership: errno %d\n", mysql_stmt_errno(st));
+	mysql_stmt_close(st);
+	(void)one;
+	(void)one_null;
 }
 
 static int match_key(MYSQL *db, const char *hash, struct job_result *result)
@@ -1098,6 +1186,9 @@ static int match_key(MYSQL *db, const char *hash, struct job_result *result)
 		result->reason = "database down";
 		return -1;
 	}
+	result->login_type = 1;
+	result->login_id = user_id;
+	discard_team(db, 1, user_id);
 	if (log_event(db, "connection", 1, user_id, 0, 0) != 0) {
 		result->reason = "database down";
 		return -1;
@@ -1224,6 +1315,9 @@ static int match_agent(MYSQL *db, const char *hash, struct job_result *result)
 		if (profile > 0)
 			take_name(result, agent_name, name_len, name_null);
 	}
+	result->login_type = 2;
+	result->login_id = agent_id;
+	discard_team(db, 2, agent_id);
 	if (log_event(db, "connection", 0, 0, 1, agent_id) != 0) {
 		result->reason = "database down";
 		return -1;
@@ -2517,7 +2611,7 @@ static int send_window_names(struct bytebuf *out, const struct proto_map5_pub *p
  * published delta filtered to that window.
  */
 static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_gen, int *have_base,
-			  unsigned char *image)
+			  unsigned char *image, struct belief_map *belief)
 {
 	struct proto_map6_chunk hdr;
 	const struct proto_map6_chunk *m6;
@@ -2532,6 +2626,7 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 	uint32_t nactors = 0;
 	int caste = 0;
 	int use_delta = 0;
+	int dirty = 0;
 	uint64_t generation;
 
 	if (sent_gen != NULL)
@@ -2638,6 +2733,19 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 					      win.origin_y))
 					continue;
 				shown[nshown++] = objects[o];
+			}
+			if (belief != NULL) {
+				int changed = belief_merge(belief, &win, cells, PROTO_VIEW6_CELLS,
+							   shown, nshown, pubs, tail->pub_count,
+							   generation, tail->sim_tick);
+
+				if (changed < 0) {
+					free(pack);
+					free(image);
+					return -1;
+				}
+				if (changed > 0)
+					dirty = 1;
 			}
 			memset(&snap, 0, sizeof snap);
 			snap.generation = generation;
@@ -2799,13 +2907,16 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 			origin_save(slot, caste, actors[i], origins_x[i], origins_y[i],
 				    m6->world_gen);
 	}
+	if (dirty)
+		(void)belief_flush(belief);
 	if (have_base != NULL)
 		*have_base = 1;
 	free(image);
 	return 0;
 }
 
-static int send_observation(int fd, int slot, uint64_t observer, uint64_t *sent_gen, int *have_base)
+static int send_observation(int fd, int slot, uint64_t observer, uint64_t *sent_gen, int *have_base,
+			    struct belief_map *belief)
 {
 	struct proto_view_snapshot snap;
 	struct proto_map_chunk chunk;
@@ -2873,7 +2984,8 @@ static int send_observation(int fd, int slot, uint64_t observer, uint64_t *sent_
 
 		memcpy(&magic, image, sizeof magic);
 		if (magic == PROTO_MAP6_MAGIC)
-			return send_map6_view(fd, slot, observer, sent_gen, have_base, image);
+			return send_map6_view(fd, slot, observer, sent_gen, have_base, image,
+					      belief);
 	}
 	memcpy(&chunk, image, sizeof chunk);
 	need = sizeof chunk;
@@ -3672,7 +3784,8 @@ static int take_commands(int fd, uint32_t session, uint32_t nbytes, uint32_t *se
 	return TAKE_REFUSED;
 }
 
-static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_out)
+static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_out,
+			struct belief_map *belief)
 {
 	struct proto_frame frame;
 	struct proto_view_command cmd;
@@ -3738,6 +3851,42 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 			      (uint32_t)sizeof reply) != 0)
 			return -1;
 		return TAKE_GM;
+	}
+	if (frame.type == (uint16_t)PROTO_VIEW_MAP_REQUEST) {
+		struct proto_view_map_request req;
+		const struct proto_view_map_request *use = NULL;
+		struct belief_frame *frames = NULL;
+		uint32_t count = 0;
+		uint32_t i;
+
+		if (frame.nbytes == 0) {
+			use = NULL;
+		} else if (frame.nbytes == (uint32_t)sizeof req) {
+			memset(&req, 0, sizeof req);
+			if (read_full(fd, &req, sizeof req) != 0 || req.reserved != 0 ||
+			    (req.have_base != 0 && req.have_base != 1)) {
+				send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
+				return -1;
+			}
+			use = &req;
+		} else {
+			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
+			return -1;
+		}
+		if (belief == NULL)
+			return TAKE_MAP;
+		if (belief_encode(belief, use, &frames, &count) != 0) {
+			belief_frames_free(frames, count);
+			return -1;
+		}
+		for (i = 0; i < count; i++) {
+			if (send_view(fd, frames[i].type, frames[i].bytes, frames[i].nbytes) != 0) {
+				belief_frames_free(frames, count);
+				return -1;
+			}
+		}
+		belief_frames_free(frames, count);
+		return TAKE_MAP;
 	}
 	if (frame.type == PROTO_VIEW_COMMANDS)
 		return take_commands(fd, session, frame.nbytes, seq_out);
@@ -4144,7 +4293,8 @@ static uint64_t map_generation(void)
 	return 0;
 }
 
-static int watch_generation(int fd, int slot, uint64_t observer, uint64_t *sent_gen, int *have_base)
+static int watch_generation(int fd, int slot, uint64_t observer, uint64_t *sent_gen, int *have_base,
+			    struct belief_map *belief)
 {
 	uint64_t now;
 	uint64_t got = 0;
@@ -4154,7 +4304,7 @@ static int watch_generation(int fd, int slot, uint64_t observer, uint64_t *sent_
 	now = map_generation();
 	if (now == *sent_gen)
 		return 0;
-	if (send_observation(fd, slot, observer, &got, have_base) != 0)
+	if (send_observation(fd, slot, observer, &got, have_base, belief) != 0)
 		return -1;
 	*sent_gen = got;
 	return 0;
@@ -4296,6 +4446,70 @@ static void deny_frame(int fd, const char *why)
 	submit_job(JOB_DENIAL, NULL, 0, 0, NULL);
 }
 
+static int send_account(int fd)
+{
+	struct proto_view_account body;
+
+	memset(&body, 0, sizeof body);
+	body.belief_map = 1;
+	return send_view(fd, (uint16_t)PROTO_VIEW_ACCOUNT, &body, (uint32_t)sizeof body);
+}
+
+static void belief_line(const char *line)
+{
+	note("%s\n", line);
+}
+
+/* NULL when the flag is clear, the ruleset is not ruleset6, or the
+ * published image cannot be sized. A file error keeps the RAM image.
+ */
+static struct belief_map *open_belief(const struct job_result *result)
+{
+	unsigned char *image;
+	struct belief_map *map;
+	uint32_t width = 0;
+	uint32_t height = 0;
+	uint64_t world_gen = 0;
+
+	if (result == NULL || result->belief_map != 1)
+		return NULL;
+	if (ruleset == NULL || ruleset->name == NULL || strcmp(ruleset->name, "ruleset6") != 0)
+		return NULL;
+	if (game_map == NULL || game_map_n == 0)
+		return NULL;
+	image = malloc(game_map_n);
+	if (image == NULL)
+		return NULL;
+	if (copy_front(image) != 0 ||
+	    belief_world_size(image, game_map_n, &width, &height, &world_gen) != 0) {
+		free(image);
+		note("belief map was not sized\n");
+		return NULL;
+	}
+	free(image);
+	map = belief_new(width, height, world_gen);
+	if (map == NULL)
+		return NULL;
+	belief_set_note(belief_line);
+	{
+		const char *file_name = result->display_name;
+		uint8_t file_len = result->name_len;
+
+		/* Players are named by the account. Agents keep the profile name. */
+		if (!result->agent) {
+			file_name = result->store_name;
+			file_len = result->store_len;
+		}
+		if (belief_flush_on && file_len > 0 && belief_store[0] != '\0') {
+			if (belief_set_file(map, result->agent, file_name, belief_store, 1) != 0 ||
+			    belief_open(map) != 0)
+				note("belief map file was not opened\n");
+		} else if (belief_flush_on)
+			note("belief map stays in memory\n");
+	}
+	return map;
+}
+
 static void handle_client(int fd)
 {
 	struct proto_frame frame;
@@ -4313,6 +4527,7 @@ static void handle_client(int fd)
 	int have_base = 0;
 	int *view_base = NULL;
 	uint32_t seq = 0;
+	struct belief_map *belief = NULL;
 
 	tv.tv_sec = 5;
 	tv.tv_usec = 0;
@@ -4376,6 +4591,7 @@ static void handle_client(int fd)
 			   slot == -2 ? COMM_DISC_SECOND_LOGIN : COMM_DISC_CLIENT, NULL);
 		return;
 	}
+	belief = open_belief(&result);
 	if (game_map != NULL) {
 		if (!result.agent) {
 			struct proto_enter annex;
@@ -4408,7 +4624,11 @@ static void handle_client(int fd)
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
-		if (send_observation(fd, slot, result.account_id, &sent_gen, view_base) != 0) {
+		if (belief != NULL && send_account(fd) != 0) {
+			note_disc(slot, COMM_DISC_ERROR);
+			goto out;
+		}
+		if (send_observation(fd, slot, result.account_id, &sent_gen, view_base, belief) != 0) {
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
@@ -4444,7 +4664,8 @@ static void handle_client(int fd)
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
 			}
-			if (watch_generation(fd, slot, result.account_id, &sent_gen, view_base) != 0) {
+			if (watch_generation(fd, slot, result.account_id, &sent_gen, view_base,
+					     belief) != 0) {
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
 			}
@@ -4463,7 +4684,7 @@ static void handle_client(int fd)
 			}
 			if ((pfd[0].revents & (POLLIN | POLLHUP)) == 0)
 				continue;
-			taken = take_command(fd, (uint32_t)slot, result.account_id, &seq);
+			taken = take_command(fd, (uint32_t)slot, result.account_id, &seq, belief);
 			if (taken == TAKE_CLOSED)
 				break;
 			if (taken == TAKE_HEARTBEAT) {
@@ -4474,7 +4695,7 @@ static void handle_client(int fd)
 					submit_job(JOB_TOUCH, NULL, result.account_id, 0, NULL);
 				continue;
 			}
-			if (taken == TAKE_SAY || taken == TAKE_GM) {
+			if (taken == TAKE_SAY || taken == TAKE_GM || taken == TAKE_MAP) {
 				note_activity(slot, 0);
 				continue;
 			}
@@ -4486,7 +4707,8 @@ static void handle_client(int fd)
 			if (taken == TAKE_REFUSED)
 				continue;
 			if (wait_applied((uint32_t)slot, seq) != 0 ||
-			    send_observation(fd, slot, result.account_id, &sent_gen, view_base) != 0) {
+			    send_observation(fd, slot, result.account_id, &sent_gen, view_base,
+					     belief) != 0) {
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
 			}
@@ -4502,7 +4724,11 @@ static void handle_client(int fd)
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
-		if (send_observation(fd, slot, 0, NULL, NULL) != 0) {
+		if (belief != NULL && send_account(fd) != 0) {
+			note_disc(slot, COMM_DISC_ERROR);
+			goto out;
+		}
+		if (send_observation(fd, slot, 0, NULL, NULL, belief) != 0) {
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
@@ -4512,6 +4738,11 @@ static void handle_client(int fd)
 			note_disc(slot, COMM_DISC_ERROR);
 	}
 out:
+	if (belief != NULL) {
+		(void)belief_flush(belief);
+		belief_free(belief);
+		belief = NULL;
+	}
 	if (entered) {
 		if (post_action((uint32_t)slot, (uint16_t)PROTO_ACTION_LEAVE,
 				result.account_id, 0, NULL, &seq) != 0 ||
@@ -4652,8 +4883,10 @@ static int read_agent_control(const char *path)
 
 /* 0 when ruleset_name is readable. A missing key, a missing file,
  * a second line, an empty value, or a value that does not fit is
- * refused. simulation_trace, flush, pause, and root_store_location
- * are left unread. The parent sets this process's working
+ * refused. flush and root_store_location are recorded when present.
+ * A second line of either is refused. A missing flush or store is
+ * not. The value on is the only flush that writes. simulation_trace
+ * and pause are left unread. The parent sets this process's working
  * directory to the game comm directory. The name is checked
  * against the exports by the caller.
  */
@@ -4662,7 +4895,11 @@ static int read_ruleset_name(const char *path, char *chosen, size_t chosen_cap)
 	FILE *fp;
 	char line[1024];
 	int name_found = 0;
+	int flush_found = 0;
+	int store_found = 0;
 
+	belief_flush_on = 0;
+	belief_store[0] = '\0';
 	if (chosen_cap < 2)
 		return -1;
 	chosen[0] = '\0';
@@ -4688,6 +4925,40 @@ static int read_ruleset_name(const char *path, char *chosen, size_t chosen_cap)
 		if (eq == NULL)
 			continue;
 		*eq = '\0';
+		value = eq + 1;
+		value[strcspn(value, "\r\n")] = '\0';
+		if (strcmp(p, "flush") == 0) {
+			if (flush_found) {
+				note("bad flush in %s\n", path);
+				fclose(fp);
+				return -1;
+			}
+			flush_found = 1;
+			if (strcmp(value, "on") == 0)
+				belief_flush_on = 1;
+			continue;
+		}
+		if (strcmp(p, "root_store_location") == 0) {
+			const char *base;
+			const char *slash;
+
+			if (store_found) {
+				note("bad root_store_location in %s\n", path);
+				fclose(fp);
+				return -1;
+			}
+			store_found = 1;
+			slash = strrchr(value, '/');
+			base = slash == NULL ? value : slash + 1;
+			n = strlen(base);
+			if (n == 0 || n >= sizeof belief_store || strchr(base, '/') != NULL) {
+				note("bad root_store_location in %s\n", path);
+				fclose(fp);
+				return -1;
+			}
+			memcpy(belief_store, base, n + 1);
+			continue;
+		}
 		if (strcmp(p, "ruleset_name") != 0)
 			continue;
 		if (name_found) {
@@ -4695,8 +4966,6 @@ static int read_ruleset_name(const char *path, char *chosen, size_t chosen_cap)
 			fclose(fp);
 			return -1;
 		}
-		value = eq + 1;
-		value[strcspn(value, "\r\n")] = '\0';
 		n = strlen(value);
 		if (n == 0 || n >= chosen_cap) {
 			note("bad ruleset_name in %s\n", path);

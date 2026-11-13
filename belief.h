@@ -1,0 +1,81 @@
+/* Local belief map for one communication thread.
+ * The thread is the only writer. Clients receive image bytes
+ * and never a path. docs/architecture/map6.md.
+ */
+#ifndef COMMUNICATION_BELIEF_H
+#define COMMUNICATION_BELIEF_H
+
+#include "view/view.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+struct belief_map;
+
+struct belief_frame {
+	uint16_t type;
+	uint8_t *bytes;
+	uint32_t nbytes;
+};
+
+/* Optional one-line logger. A NULL function drops the line. */
+void belief_set_note(void (*fn)(const char *line));
+
+/* 0 when the published MAP6 image has a rectangular cell grid.
+ * image_n may be the full cache or just the header and cells.
+ */
+int belief_world_size(const void *image, size_t image_n, uint32_t *width,
+		      uint32_t *height, uint64_t *world_gen);
+
+/* Every cell is terrain_id 0 and watermark 0. */
+struct belief_map *belief_new(uint32_t width, uint32_t height, uint64_t world_gen);
+void belief_free(struct belief_map *map);
+
+uint32_t belief_width(const struct belief_map *map);
+uint32_t belief_height(const struct belief_map *map);
+const struct proto_map6_cell *belief_cells(const struct belief_map *map);
+uint32_t belief_object_count(const struct belief_map *map);
+const struct proto_map_object *belief_objects(const struct belief_map *map);
+const char *belief_path(const struct belief_map *map);
+
+/* Remember cwd/players|agents/<name>/<basename>. flush 0 does not
+ * create the directory. The basename is one path component.
+ * 0 stored the path. -1 the name or the basename is unusable.
+ */
+int belief_set_file(struct belief_map *map, int agent, const char *name,
+		    const char *basename, int flush);
+
+/* flush 0 returns 0 and does not touch the disk. flush 1 loads an
+ * existing file. A missing file is written empty. A short or bad
+ * file is replaced with the empty image and written back.
+ */
+int belief_open(struct belief_map *map);
+
+/* flush 0 or an empty path returns 0. Otherwise path.tmp, fsync,
+ * rename, and fsync the parent directory.
+ */
+int belief_flush(struct belief_map *map);
+
+/* Copy the viewport into this map by world coordinate. Cells outside
+ * the world are skipped. An object inside the window is inserted or
+ * updated. A remembered object inside the window that is absent from
+ * objs is dropped. Returns 1 when the image changed, 0 when it did
+ * not, -1 when the arguments are unusable.
+ */
+int belief_merge(struct belief_map *map, const struct proto_view6_window *win,
+		 const struct proto_map6_cell *cells, uint32_t ncells,
+		 const struct proto_map_object *objs, uint32_t nobjs,
+		 const struct proto_map5_pub *pubs, uint32_t npubs,
+		 uint64_t generation, uint64_t sim_tick);
+
+/* req NULL, or have_base 0, is a chunked full image. A matching
+ * world_gen and have_base 1 is one MAP_DELTA of cells and objects
+ * above watermark, or a full image when the ops would pass
+ * PROTO_DELTA_MAX. A world_gen mismatch is a full image.
+ * *out is one malloc. Each frame's bytes is its own malloc.
+ */
+int belief_encode(const struct belief_map *map, const struct proto_view_map_request *req,
+		  struct belief_frame **out, uint32_t *count);
+void belief_frames_free(struct belief_frame *frames, uint32_t count);
+
+#endif
