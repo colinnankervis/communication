@@ -1,10 +1,10 @@
 ## Project instructions
 
-- The public face of a game. `communication.c` is the program. `build/communication` is the binary. The master passes the listen fd, the control fd, the map fd, the database, and the port. This process does not choose them and does not spawn further daemons. Its working directory is `<game>/comm`.
+- The public face of a game. `communication.c` is the program. `build/communication` is the binary. The master passes the listen fd, the control fd, the map fd, the database, and the port. The master role `core_daemons=yes` is what spawns this process, and that spawn passes `--bus-read-fd` and `--bus-write-fd`. This process does not choose them and does not spawn further daemons. The bus is one thread. Its working directory is `<game>/comm`.
 - It links both ruleset archives and selects the export named by `ruleset_name` in the game config. The ruleset body stays in the ruleset repository. This process extracts the centered 9×9 and sends it on the session. It does not decide movement, harvest, or affordances.
 - It does not talk to simulation by socket. They share the memory the master allocated. One thread per accepted socket, up to the session cap. The logging thread is the only holder of the database connection.
 - `config/communication.cnf` is the MariaDB sample. The installed file is `/etc/gamed/communication.cnf`.
-- `docs/architecture/communication-daemon.md` binds spawn and login. `docs/architecture/map6.md` binds the viewport that is sent. Belief-map files in that note are a later phase. `token_test.c` is the test. `make test` builds and runs it.
+- `docs/architecture/communication-daemon.md` binds spawn and login. `docs/architecture/map6.md` binds the viewport, the belief map, and the team publish. `make test` builds and runs `token_test`, `belief_test`, and `bus_test`.
 - `build/` is compiler output.
 
 ## Branch rules

@@ -76,6 +76,15 @@ int belief_merge(struct belief_map *map, const struct proto_view6_window *win,
  */
 int belief_encode(const struct belief_map *map, const struct proto_view_map_request *req,
 		  struct belief_frame **out, uint32_t *count);
+
+/* One MAP_DELTA of the cells and objects stored in win. A further
+ * frame carries objects when they do not fit beside the cells.
+ * *count is 0 when the window is outside the world. Returns -1 when
+ * the arguments are unusable or the bytes cannot be packed.
+ */
+int belief_encode_window(const struct belief_map *map, const struct proto_view6_window *win,
+			 uint64_t generation, uint64_t sim_tick,
+			 struct belief_frame **out, uint32_t *count);
 void belief_frames_free(struct belief_frame *frames, uint32_t count);
 
 #endif

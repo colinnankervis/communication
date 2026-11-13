@@ -1,0 +1,429 @@
+/* Communication end of the two message rings.
+ * One thread posts comm → message and pulls message → comm.
+ * Session threads queue a viewport and merge what comes back.
+ * With no rings open, every call does nothing.
+ */
+
+#include "bus.h"
+#include "message/bus.h"
+#include "region/region.h"
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+
+#define BUS_INBOX 8u
+#define BUS_OUT 64u
+
+struct bus_slot {
+	int on;
+	int belief;
+	uint32_t login_type;
+	uint64_t login_id;
+	uint32_t team_id;
+	unsigned char *inbox[BUS_INBOX];
+	uint32_t inbox_len[BUS_INBOX];
+	uint32_t inbox_n;
+};
+
+struct bus_out {
+	uint32_t team_id;
+	uint32_t length;
+	unsigned char *bytes;
+};
+
+static struct bus_slot slots[PROTO_CONTROL_REGION_SESSION_CAP];
+static struct bus_out outq[BUS_OUT];
+static uint32_t out_head;
+static uint32_t out_n;
+static pthread_mutex_t bus_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t bus_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t bus_thr;
+static atomic_int bus_stop;
+static int bus_on;
+static void *read_ring;
+static void *write_ring;
+
+_Static_assert(sizeof(struct proto_msg_route) +
+		       PROTO_VIEW_MAX_OBJECTS * sizeof(struct proto_map_object) +
+		       PROTO_VIEW_MAX_OBJECTS * sizeof(struct proto_msg_name) +
+		       sizeof(struct proto_msg_slot) <=
+		   PROTO_MSG_SLOT,
+	       "viewport fits in a ring slot");
+
+static void slot_clear(struct bus_slot *slot)
+{
+	uint32_t i;
+
+	for (i = 0; i < slot->inbox_n; i++)
+		free(slot->inbox[i]);
+	memset(slot, 0, sizeof *slot);
+}
+
+static int enqueue_inbox(struct bus_slot *slot, const unsigned char *payload, uint32_t length)
+{
+	unsigned char *copy;
+
+	if (slot->inbox_n >= BUS_INBOX)
+		return -1;
+	copy = malloc(length == 0 ? 1 : length);
+	if (copy == NULL)
+		return -1;
+	if (length != 0)
+		memcpy(copy, payload, length);
+	slot->inbox[slot->inbox_n] = copy;
+	slot->inbox_len[slot->inbox_n] = length;
+	slot->inbox_n++;
+	return 0;
+}
+
+static void deliver(const unsigned char *payload, uint32_t length, uint32_t team)
+{
+	struct proto_msg_route route;
+	uint32_t i;
+
+	if (length < sizeof route)
+		return;
+	memcpy(&route, payload, sizeof route);
+	pthread_mutex_lock(&bus_mu);
+	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+		struct bus_slot *slot = &slots[i];
+
+		if (!slot->on || !slot->belief || slot->team_id != team)
+			continue;
+		if (slot->login_type != route.dest_type || slot->login_id != route.dest_id)
+			continue;
+		/* The publishing session already merged. A colliding
+		 * slot index on another login still receives the copy.
+		 */
+		if (i == route.source_slot && slot->login_type == route.source_type &&
+		    slot->login_id == route.source_id)
+			continue;
+		(void)enqueue_inbox(slot, payload, length);
+	}
+	pthread_mutex_unlock(&bus_mu);
+}
+
+static void *bus_main(void *unused)
+{
+	(void)unused;
+	while (!atomic_load(&bus_stop)) {
+		struct bus_out item;
+		int have = 0;
+
+		pthread_mutex_lock(&bus_mu);
+		if (out_n == 0) {
+			struct timespec ts;
+
+			if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+				ts.tv_nsec += 1000000L;
+				if (ts.tv_nsec >= 1000000000L) {
+					ts.tv_sec++;
+					ts.tv_nsec -= 1000000000L;
+				}
+				pthread_cond_timedwait(&bus_cv, &bus_mu, &ts);
+			}
+		}
+		if (out_n > 0) {
+			item = outq[out_head];
+			out_head = (out_head + 1u) % BUS_OUT;
+			out_n--;
+			memset(&outq[out_head == 0 ? BUS_OUT - 1u : out_head - 1u], 0,
+			       sizeof outq[0]);
+			have = 1;
+		}
+		pthread_mutex_unlock(&bus_mu);
+		if (have) {
+			(void)proto_msg_post(write_ring, PROTO_MSG_TYPE_VIEWPORT, item.team_id,
+					     item.bytes, item.length);
+			free(item.bytes);
+		}
+		for (;;) {
+			unsigned char payload[PROTO_MSG_SLOT];
+			uint32_t type = 0;
+			uint32_t team = 0;
+			uint32_t length = 0;
+			int rc;
+
+			rc = proto_msg_pull(read_ring, &type, &team, payload, sizeof payload,
+					    &length);
+			if (rc == 0)
+				break;
+			if (rc < 0)
+				continue;
+			if (type != PROTO_MSG_TYPE_VIEWPORT || team == 0)
+				continue;
+			deliver(payload, length, team);
+		}
+	}
+	return NULL;
+}
+
+static int map_ring(int fd, void **out)
+{
+	struct stat st;
+	void *mem;
+	struct proto_msg_ring head;
+
+	if (fstat(fd, &st) != 0 || st.st_size < (off_t)PROTO_MSG_BYTES)
+		return -1;
+	mem = mmap(NULL, PROTO_MSG_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (mem == MAP_FAILED)
+		return -1;
+	memcpy(&head, mem, sizeof head);
+	if (head.magic != PROTO_MSG_MAGIC || head.version != PROTO_MSG_VERSION ||
+	    head.slot_count != PROTO_MSG_SLOTS || head.slot_bytes != PROTO_MSG_SLOT) {
+		munmap(mem, PROTO_MSG_BYTES);
+		return -1;
+	}
+	*out = mem;
+	return 0;
+}
+
+int bus_open(int read_fd, int write_fd)
+{
+	if (bus_on)
+		return 0;
+	if (map_ring(read_fd, &read_ring) != 0)
+		return -1;
+	if (map_ring(write_fd, &write_ring) != 0) {
+		munmap(read_ring, PROTO_MSG_BYTES);
+		read_ring = NULL;
+		return -1;
+	}
+	atomic_store(&bus_stop, 0);
+	if (pthread_create(&bus_thr, NULL, bus_main, NULL) != 0) {
+		munmap(read_ring, PROTO_MSG_BYTES);
+		munmap(write_ring, PROTO_MSG_BYTES);
+		read_ring = NULL;
+		write_ring = NULL;
+		return -1;
+	}
+	bus_on = 1;
+	return 0;
+}
+
+void bus_bind(uint32_t slot, uint32_t login_type, uint64_t login_id, uint32_t team_id, int belief)
+{
+	if (!bus_on || slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return;
+	pthread_mutex_lock(&bus_mu);
+	slot_clear(&slots[slot]);
+	slots[slot].on = 1;
+	slots[slot].belief = belief ? 1 : 0;
+	slots[slot].login_type = login_type;
+	slots[slot].login_id = login_id;
+	slots[slot].team_id = team_id;
+	pthread_mutex_unlock(&bus_mu);
+}
+
+void bus_unbind(uint32_t slot)
+{
+	if (!bus_on || slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return;
+	pthread_mutex_lock(&bus_mu);
+	slot_clear(&slots[slot]);
+	pthread_mutex_unlock(&bus_mu);
+}
+
+static void fill_name(struct proto_msg_name *dst, uint64_t object_id,
+		      const struct proto_map5_pub *pubs, uint32_t npub)
+{
+	uint32_t i;
+
+	memset(dst, 0, sizeof *dst);
+	if (pubs == NULL)
+		return;
+	for (i = 0; i < npub; i++) {
+		if (pubs[i].object_id != object_id)
+			continue;
+		if (pubs[i].name_len == 0 || pubs[i].name_len > PROTO_MAP5_NAME_MAX)
+			return;
+		dst->name_len = pubs[i].name_len;
+		memcpy(dst->name, pubs[i].name, pubs[i].name_len);
+		return;
+	}
+}
+
+int bus_publish(uint32_t slot, const struct proto_view6_window *win,
+		const struct proto_map6_cell *cells, const struct proto_map_object *objs,
+		uint32_t nobj, const struct proto_map5_pub *pubs, uint32_t npub,
+		uint64_t generation, uint64_t sim_tick)
+{
+	struct proto_msg_route route;
+	unsigned char *packed;
+	uint32_t team_id;
+	uint32_t login_type;
+	uint64_t login_id;
+	uint32_t length;
+	uint32_t i;
+	size_t need;
+
+	if (!bus_on || win == NULL || cells == NULL || slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return 0;
+	if (nobj > PROTO_VIEW_MAX_OBJECTS)
+		nobj = PROTO_VIEW_MAX_OBJECTS;
+	if (nobj > 0 && objs == NULL)
+		return 0;
+	pthread_mutex_lock(&bus_mu);
+	if (!slots[slot].on || !slots[slot].belief || slots[slot].team_id == 0) {
+		pthread_mutex_unlock(&bus_mu);
+		return 0;
+	}
+	team_id = slots[slot].team_id;
+	login_type = slots[slot].login_type;
+	login_id = slots[slot].login_id;
+	pthread_mutex_unlock(&bus_mu);
+
+	need = sizeof route + (size_t)nobj * sizeof(struct proto_map_object) +
+	       (size_t)nobj * sizeof(struct proto_msg_name);
+	if (need > PROTO_MSG_SLOT - sizeof(struct proto_msg_slot))
+		return 0;
+	packed = malloc(need);
+	if (packed == NULL)
+		return 0;
+	memset(&route, 0, sizeof route);
+	route.dest_type = 0;
+	route.source_slot = slot;
+	route.dest_id = 0;
+	route.source_id = login_id;
+	route.source_type = login_type;
+	route.nobj = nobj;
+	route.generation = generation;
+	route.sim_tick = sim_tick;
+	route.win = *win;
+	memcpy(route.cells, cells, sizeof route.cells);
+	memcpy(packed, &route, sizeof route);
+	if (nobj != 0) {
+		struct proto_map_object *out_objs =
+			(struct proto_map_object *)(packed + sizeof route);
+		struct proto_msg_name *out_names =
+			(struct proto_msg_name *)(out_objs + nobj);
+
+		memcpy(out_objs, objs, (size_t)nobj * sizeof *out_objs);
+		for (i = 0; i < nobj; i++)
+			fill_name(&out_names[i], objs[i].object_id, pubs, npub);
+	}
+	length = (uint32_t)need;
+
+	pthread_mutex_lock(&bus_mu);
+	if (!slots[slot].on || !slots[slot].belief || slots[slot].team_id != team_id ||
+	    slots[slot].login_id != login_id || slots[slot].login_type != login_type) {
+		pthread_mutex_unlock(&bus_mu);
+		free(packed);
+		return 0;
+	}
+	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+		if (i == slot || !slots[i].on || !slots[i].belief)
+			continue;
+		if (slots[i].login_type != login_type || slots[i].login_id != login_id)
+			continue;
+		if (slots[i].team_id != team_id)
+			continue;
+		(void)enqueue_inbox(&slots[i], packed, length);
+	}
+	if (out_n < BUS_OUT) {
+		uint32_t at = (out_head + out_n) % BUS_OUT;
+
+		outq[at].team_id = team_id;
+		outq[at].length = length;
+		outq[at].bytes = packed;
+		out_n++;
+		packed = NULL;
+		pthread_cond_signal(&bus_cv);
+	}
+	pthread_mutex_unlock(&bus_mu);
+	free(packed);
+	return 0;
+}
+
+static int apply_one(struct belief_map *belief, const unsigned char *payload, uint32_t length)
+{
+	struct proto_msg_route route;
+	struct proto_map5_pub *pubs = NULL;
+	const struct proto_map_object *objs;
+	const struct proto_msg_name *names;
+	size_t need;
+	uint32_t i;
+	int changed;
+
+	if (length < sizeof route)
+		return 0;
+	memcpy(&route, payload, sizeof route);
+	if (route.nobj > PROTO_VIEW_MAX_OBJECTS)
+		return 0;
+	need = sizeof route + (size_t)route.nobj * sizeof(struct proto_map_object) +
+	       (size_t)route.nobj * sizeof(struct proto_msg_name);
+	if (need != length)
+		return 0;
+	objs = (const struct proto_map_object *)(payload + sizeof route);
+	names = (const struct proto_msg_name *)(objs + route.nobj);
+	if (route.nobj > 0) {
+		pubs = calloc(route.nobj, sizeof *pubs);
+		if (pubs == NULL)
+			return -1;
+		for (i = 0; i < route.nobj; i++) {
+			pubs[i].object_id = objs[i].object_id;
+			if (names[i].name_len == 0 || names[i].name_len > PROTO_MAP5_NAME_MAX)
+				continue;
+			pubs[i].name_len = names[i].name_len;
+			memcpy(pubs[i].name, names[i].name, names[i].name_len);
+		}
+	}
+	changed = belief_merge(belief, &route.win, route.cells, PROTO_VIEW6_CELLS, objs,
+			       route.nobj, pubs, route.nobj, route.generation, route.sim_tick);
+	free(pubs);
+	return changed;
+}
+
+int bus_apply(uint32_t slot, struct belief_map *belief,
+	      int (*on_change)(void *ctx, const struct proto_view6_window *win,
+			       uint64_t generation, uint64_t sim_tick),
+	      void *ctx)
+{
+	unsigned char *inbox[BUS_INBOX];
+	uint32_t lens[BUS_INBOX];
+	uint32_t n = 0;
+	uint32_t i;
+	int changed = 0;
+	int bad = 0;
+
+	if (belief == NULL || !bus_on || slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return 0;
+	pthread_mutex_lock(&bus_mu);
+	if (slots[slot].on && slots[slot].belief) {
+		n = slots[slot].inbox_n;
+		for (i = 0; i < n; i++) {
+			inbox[i] = slots[slot].inbox[i];
+			lens[i] = slots[slot].inbox_len[i];
+			slots[slot].inbox[i] = NULL;
+			slots[slot].inbox_len[i] = 0;
+		}
+		slots[slot].inbox_n = 0;
+	}
+	pthread_mutex_unlock(&bus_mu);
+	for (i = 0; i < n; i++) {
+		int rc = apply_one(belief, inbox[i], lens[i]);
+
+		if (rc > 0 && on_change != NULL && lens[i] >= sizeof(struct proto_msg_route)) {
+			struct proto_msg_route route;
+
+			memcpy(&route, inbox[i], sizeof route);
+			if (on_change(ctx, &route.win, route.generation, route.sim_tick) != 0)
+				rc = -1;
+		}
+		free(inbox[i]);
+		if (rc < 0)
+			bad = 1;
+		else if (rc > 0)
+			changed = 1;
+	}
+	if (bad)
+		return -1;
+	return changed;
+}
