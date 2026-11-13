@@ -161,6 +161,19 @@ static void test_frames(void)
 	expect(belief_encode(map, &req, &frames, &count) == 0, "mismatch encode");
 	expect(count == 3 && frames[0].type == (uint16_t)PROTO_VIEW_MAP_IMAGE, "full fallback");
 	belief_frames_free(frames, count);
+	frames = NULL;
+	expect(belief_encode_window(map, &win, 4, 6, &frames, &count) == 0, "window encode");
+	expect(count == 1 && frames[0].type == (uint16_t)PROTO_VIEW_MAP_DELTA, "window delta");
+	{
+		struct proto_view_map_delta delta;
+
+		memcpy(&delta, frames[0].bytes, sizeof delta);
+		expect(delta.world_gen == 9 && delta.ruleset_id == 6u, "window names the map");
+		expect(delta.generation == 4 && delta.sim_tick == 6, "window names the tick");
+		expect(delta.op_count > 0 && (delta.flags & (uint32_t)PROTO_VIEW_MORE) == 0,
+		       "window cells");
+	}
+	belief_frames_free(frames, count);
 	belief_free(map);
 }
 

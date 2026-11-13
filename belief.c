@@ -1004,6 +1004,178 @@ static int encode_delta(const struct belief_map *map, uint64_t base,
 	return 0;
 }
 
+static int pack_delta(const struct belief_map *map, const struct proto_view6_window *win,
+		      uint64_t generation, uint64_t sim_tick, const uint8_t *ops, uint32_t at,
+		      uint32_t op_count, struct belief_frame **frames, uint32_t *count,
+		      uint32_t *cap)
+{
+	struct proto_view_map_delta hdr;
+	struct proto_view6_window head;
+	struct grow g;
+	uint8_t *bytes;
+
+	memset(&g, 0, sizeof g);
+	memset(&hdr, 0, sizeof hdr);
+	head = *win;
+	head.world_gen = map->world_gen;
+	head.reserved0 = 0;
+	head.reserved1 = 0;
+	hdr.world_gen = map->world_gen;
+	hdr.generation = generation;
+	hdr.op_count = op_count;
+	hdr.ruleset_id = 6u;
+	hdr.sim_tick = sim_tick;
+	if (grow_add(&g, &hdr, sizeof hdr) != 0 || grow_add(&g, &head, sizeof head) != 0 ||
+	    (at != 0 && grow_add(&g, ops, at) != 0)) {
+		free(g.p);
+		return -1;
+	}
+	if (g.n > UINT32_MAX) {
+		free(g.p);
+		return -1;
+	}
+	bytes = g.p;
+	if (push_frame(frames, count, cap, (uint16_t)PROTO_VIEW_MAP_DELTA, bytes,
+		       (uint32_t)g.n) != 0) {
+		free(bytes);
+		return -1;
+	}
+	return 0;
+}
+
+static int append_cell_op(uint8_t *ops, uint32_t *at, uint32_t *op_count,
+			  const struct proto_map6_cell *cell)
+{
+	struct proto_delta_op op;
+
+	if (*at > PROTO_DELTA_MAX - (uint32_t)sizeof op - (uint32_t)sizeof *cell)
+		return -1;
+	memset(&op, 0, sizeof op);
+	op.code = (uint16_t)PROTO_DELTA_CELL_REPLACE;
+	op.nbytes = (uint32_t)sizeof *cell;
+	memcpy(ops + *at, &op, sizeof op);
+	*at += (uint32_t)sizeof op;
+	memcpy(ops + *at, cell, sizeof *cell);
+	*at += (uint32_t)sizeof *cell;
+	(*op_count)++;
+	return 0;
+}
+
+static int append_object_op(uint8_t *ops, uint32_t *at, uint32_t *op_count,
+			    const struct belief_map *map, uint32_t index)
+{
+	struct proto_delta_op op;
+	uint16_t name_len = map->name_len[index];
+	uint16_t name_reserved = 0;
+	uint32_t pad_n;
+	uint32_t body;
+
+	if (name_len > PROTO_VIEW_NAME_MAX)
+		name_len = 0;
+	pad_n = (4u - (name_len % 4u)) % 4u;
+	body = (uint32_t)sizeof(struct proto_map_object) + 4u + name_len + pad_n;
+	if ((size_t)*at + sizeof op + body > PROTO_DELTA_MAX)
+		return -1;
+	memset(&op, 0, sizeof op);
+	op.code = (uint16_t)PROTO_DELTA_OBJECT_REPLACE;
+	op.nbytes = body;
+	memcpy(ops + *at, &op, sizeof op);
+	*at += (uint32_t)sizeof op;
+	memcpy(ops + *at, &map->objects[index], sizeof map->objects[index]);
+	*at += (uint32_t)sizeof map->objects[index];
+	memcpy(ops + *at, &name_len, sizeof name_len);
+	*at += (uint32_t)sizeof name_len;
+	memcpy(ops + *at, &name_reserved, sizeof name_reserved);
+	*at += (uint32_t)sizeof name_reserved;
+	if (name_len != 0) {
+		memcpy(ops + *at, map->name[index], name_len);
+		*at += name_len;
+	}
+	if (pad_n != 0) {
+		memset(ops + *at, 0, pad_n);
+		*at += pad_n;
+	}
+	(*op_count)++;
+	return 0;
+}
+
+int belief_encode_window(const struct belief_map *map, const struct proto_view6_window *win,
+			 uint64_t generation, uint64_t sim_tick, struct belief_frame **out,
+			 uint32_t *count)
+{
+	uint8_t cells[PROTO_DELTA_MAX];
+	uint8_t objs[PROTO_DELTA_MAX];
+	uint32_t cell_at = 0;
+	uint32_t cell_ops = 0;
+	uint32_t obj_at = 0;
+	uint32_t obj_ops = 0;
+	uint32_t cap = 0;
+	uint32_t i;
+	int32_t y;
+	int32_t x;
+
+	if (map == NULL || win == NULL || out == NULL || count == NULL)
+		return -1;
+	*out = NULL;
+	*count = 0;
+	for (y = win->origin_y; y < win->origin_y + (int32_t)PROTO_VIEW6_SIDE; y++) {
+		for (x = win->origin_x; x < win->origin_x + (int32_t)PROTO_VIEW6_SIDE; x++) {
+			const struct proto_map6_cell *cell;
+
+			if (!on_world(map, x, y))
+				continue;
+			cell = &map->cells[(uint32_t)y * map->width + (uint32_t)x];
+			if (append_cell_op(cells, &cell_at, &cell_ops, cell) != 0)
+				return -1;
+		}
+	}
+	for (i = 0; i < map->object_count; i++) {
+		if (!in_window(map->objects[i].x, map->objects[i].y, win) ||
+		    !on_world(map, map->objects[i].x, map->objects[i].y))
+			continue;
+		if (append_object_op(objs, &obj_at, &obj_ops, map, i) != 0) {
+			belief_frames_free(*out, *count);
+			*out = NULL;
+			*count = 0;
+			return -1;
+		}
+	}
+	if (cell_ops == 0 && obj_ops == 0)
+		return 0;
+	if (cell_ops > 0 && obj_ops > 0 &&
+	    (size_t)cell_at + obj_at <= PROTO_DELTA_MAX) {
+		uint8_t both[PROTO_DELTA_MAX];
+
+		memcpy(both, cells, cell_at);
+		memcpy(both + cell_at, objs, obj_at);
+		if (pack_delta(map, win, generation, sim_tick, both, cell_at + obj_at,
+			       cell_ops + obj_ops, out, count, &cap) != 0) {
+			belief_frames_free(*out, *count);
+			*out = NULL;
+			*count = 0;
+			return -1;
+		}
+		return 0;
+	}
+	if (cell_ops > 0 &&
+	    pack_delta(map, win, generation, sim_tick, cells, cell_at, cell_ops, out, count,
+		       &cap) != 0) {
+		belief_frames_free(*out, *count);
+		*out = NULL;
+		*count = 0;
+		return -1;
+	}
+	if (obj_ops > 0 &&
+	    pack_delta(map, win, generation, sim_tick, objs, obj_at, obj_ops, out, count,
+		       &cap) != 0) {
+		belief_frames_free(*out, *count);
+		*out = NULL;
+		*count = 0;
+		return -1;
+	}
+	return 0;
+}
+
 int belief_encode(const struct belief_map *map, const struct proto_view_map_request *req,
 		  struct belief_frame **out, uint32_t *count)
 {

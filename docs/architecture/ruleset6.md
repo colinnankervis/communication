@@ -8,11 +8,11 @@ Current. The extract is `map6.md` in this directory.
 
 Built. One belief map per login. The file, the merge, and the system-channel reply are `map6.md` in this directory.
 
-The membership SELECT runs at login and the row is discarded. This phase does not publish or receive. Team tables are `message/docs/architecture/team-maps.md`.
+The membership SELECT runs at login and the id is stored. With no message rings this phase does not publish or receive. Team tables are `message/docs/architecture/team-maps.md`.
 
 ## Phase 3
 
-Not built. The rule is the Phase 3 section of `map6.md` in this directory.
+Built. The rule is the Phase 3 section of `map6.md` in this directory.
 If `belief_map` is set and the login is a team member, this process
 publishes the viewport after the local merge and merges a teammate
 viewport into that same local belief map. It remains the sole writer.

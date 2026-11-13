@@ -1,0 +1,217 @@
+/* In-process ring. No database. A sibling session is merged here.
+ * Another login is merged only after the slot is copied onto the
+ * return ring, which is what the message process does.
+ */
+
+#include "belief.h"
+#include "bus.h"
+#include "message/bus.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+struct ring {
+	int fd;
+	void *mem;
+};
+
+static int failed;
+
+static void expect(int cond, const char *what)
+{
+	if (cond)
+		return;
+	fprintf(stderr, "bus_test: %s\n", what);
+	failed = 1;
+}
+
+static int make_ring(struct ring *ring)
+{
+	struct proto_msg_ring *head;
+
+	ring->fd = memfd_create("bus-test", 0);
+	if (ring->fd < 0)
+		return -1;
+	if (ftruncate(ring->fd, (off_t)PROTO_MSG_BYTES) != 0)
+		return -1;
+	ring->mem = mmap(NULL, PROTO_MSG_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, ring->fd, 0);
+	if (ring->mem == MAP_FAILED)
+		return -1;
+	memset(ring->mem, 0, PROTO_MSG_BYTES);
+	head = ring->mem;
+	head->magic = PROTO_MSG_MAGIC;
+	head->version = PROTO_MSG_VERSION;
+	head->slot_count = PROTO_MSG_SLOTS;
+	head->slot_bytes = PROTO_MSG_SLOT;
+	return 0;
+}
+
+static void fill_view(struct proto_view6_window *win, struct proto_map6_cell *cells,
+		      struct proto_map_object *obj, struct proto_map5_pub *pub)
+{
+	uint32_t i;
+
+	memset(win, 0, sizeof *win);
+	memset(cells, 0, sizeof(struct proto_map6_cell) * PROTO_VIEW6_CELLS);
+	memset(obj, 0, sizeof *obj);
+	memset(pub, 0, sizeof *pub);
+	win->origin_x = 0;
+	win->origin_y = 0;
+	win->world_gen = 7;
+	for (i = 0; i < PROTO_VIEW6_CELLS; i++) {
+		cells[i].x = (int32_t)(i % PROTO_VIEW6_SIDE);
+		cells[i].y = (int32_t)(i / PROTO_VIEW6_SIDE);
+		cells[i].terrain_id = i == 40 ? 3u : 1u;
+		cells[i].watermark = 9;
+	}
+	obj->object_id = 42;
+	obj->x = 4;
+	obj->y = 4;
+	pub->object_id = 42;
+	pub->name_len = 4;
+	memcpy(pub->name, "deer", 4);
+}
+
+static int wait_pull(void *ring, uint32_t *type, uint32_t *team, unsigned char *payload,
+		     uint32_t *length)
+{
+	int i;
+
+	for (i = 0; i < 1000; i++) {
+		struct timespec pause;
+		int rc = proto_msg_pull(ring, type, team, payload, PROTO_MSG_SLOT, length);
+
+		if (rc == 1)
+			return 1;
+		if (rc < 0)
+			return -1;
+		pause.tv_sec = 0;
+		pause.tv_nsec = 1000000L;
+		nanosleep(&pause, NULL);
+	}
+	return 0;
+}
+
+static int wait_apply(uint32_t slot, struct belief_map *map)
+{
+	int i;
+
+	for (i = 0; i < 1000; i++) {
+		struct timespec pause;
+		int rc = bus_apply(slot, map, NULL, NULL);
+
+		if (rc != 0)
+			return rc;
+		pause.tv_sec = 0;
+		pause.tv_nsec = 1000000L;
+		nanosleep(&pause, NULL);
+	}
+	return 0;
+}
+
+int main(void)
+{
+	struct ring inbound;
+	struct ring outbound;
+	struct proto_view6_window win;
+	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
+	struct proto_map_object obj;
+	struct proto_map5_pub pub;
+	struct belief_map *sibling;
+	struct belief_map *other;
+	struct belief_map *clear;
+	unsigned char payload[PROTO_MSG_SLOT];
+	struct proto_msg_route route;
+	const struct proto_msg_name *names;
+	uint32_t type = 0;
+	uint32_t team = 0;
+	uint32_t length = 0;
+	int rc;
+
+	if (make_ring(&inbound) != 0 || make_ring(&outbound) != 0)
+		return 1;
+	if (bus_open(inbound.fd, outbound.fd) != 0)
+		return 1;
+	fill_view(&win, cells, &obj, &pub);
+	bus_bind(0, 1, 2, 1, 1);
+	bus_bind(1, 1, 2, 1, 1);
+	bus_bind(2, 1, 3, 1, 1);
+	bus_bind(3, 1, 4, 1, 0);
+	expect(bus_publish(0, &win, cells, &obj, 1, &pub, 1, 11, 22) == 0, "publish");
+	sibling = belief_new(20, 20, 7);
+	expect(sibling != NULL, "sibling map");
+	if (sibling != NULL) {
+		expect(bus_apply(1, sibling, NULL, NULL) == 1, "sibling merge");
+		expect(belief_cells(sibling)[4u * 20u + 4u].terrain_id == 3u, "sibling terrain");
+		expect(belief_object_count(sibling) == 1u, "sibling object");
+	}
+	{
+		struct belief_map *waiting = belief_new(20, 20, 7);
+
+		expect(waiting != NULL, "waiting map");
+		if (waiting != NULL) {
+			expect(bus_apply(2, waiting, NULL, NULL) == 0, "other login waits for the ring");
+			expect(belief_cells(waiting)[4u * 20u + 4u].terrain_id == 0u,
+			       "other login is unchanged");
+		}
+		belief_free(waiting);
+	}
+	expect(bus_publish(3, &win, cells, &obj, 1, &pub, 1, 11, 22) == 0, "flag clear publish");
+	rc = wait_pull(outbound.mem, &type, &team, payload, &length);
+	expect(rc == 1, "outbound slot");
+	expect(type == PROTO_MSG_TYPE_VIEWPORT && team == 1u, "outbound header");
+	expect(length >= sizeof route, "outbound length");
+	if (rc == 1 && length >= sizeof route) {
+		const struct proto_map_object *objs;
+
+		memcpy(&route, payload, sizeof route);
+		objs = (const struct proto_map_object *)(payload + sizeof route);
+		names = (const struct proto_msg_name *)(objs + route.nobj);
+		expect(route.source_type == 1u && route.source_id == 2u, "source login");
+		expect(route.dest_id == 0 && route.dest_type == 0, "unset destination");
+		expect(route.nobj == 1u && route.cells[40].terrain_id == 3u, "packed cells");
+		expect(names[0].name_len == 4 && memcmp(names[0].name, "deer", 4) == 0, "packed name");
+		expect(proto_msg_pull(outbound.mem, &type, &team, payload, PROTO_MSG_SLOT,
+				      &length) == 0,
+		       "flag clear did not post");
+		route.dest_type = 1;
+		route.dest_id = 3;
+		memcpy(payload, &route, sizeof route);
+		expect(proto_msg_post(inbound.mem, PROTO_MSG_TYPE_VIEWPORT, 1, payload, length) == 0,
+		       "return post");
+	}
+	other = belief_new(20, 20, 7);
+	expect(other != NULL, "other map");
+	if (other != NULL) {
+		expect(wait_apply(2, other) == 1, "other login merge");
+		expect(belief_cells(other)[0].terrain_id == 1u, "other terrain");
+	}
+	clear = belief_new(20, 20, 7);
+	if (rc == 1 && length >= sizeof route) {
+		struct timespec pause;
+
+		route.dest_id = 4;
+		memcpy(payload, &route, sizeof route);
+		expect(proto_msg_post(inbound.mem, PROTO_MSG_TYPE_VIEWPORT, 1, payload, length) == 0,
+		       "flag clear post");
+		pause.tv_sec = 0;
+		pause.tv_nsec = 20000000L;
+		nanosleep(&pause, NULL);
+	}
+	expect(bus_apply(3, clear, NULL, NULL) == 0, "flag clear ignores the copy");
+	if (clear != NULL)
+		expect(belief_cells(clear)[4u * 20u + 4u].terrain_id == 0u, "flag clear map");
+	expect(bus_apply(0, NULL, NULL, NULL) == 0, "null belief");
+	bus_unbind(1);
+	expect(bus_publish(0, &win, cells, &obj, 1, &pub, 1, 12, 23) == 0, "second publish");
+	if (sibling != NULL)
+		expect(bus_apply(1, sibling, NULL, NULL) == 0, "unbound sibling");
+	belief_free(sibling);
+	belief_free(other);
+	belief_free(clear);
+	return failed ? 1 : 0;
+}

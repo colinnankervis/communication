@@ -6,11 +6,12 @@
  * active_player. Type PROTO_LOGIN_AGENT matches that game's agent
  * table. An agent skips expiry and does not write active_player.
  * One agent key may hold many connections, one per loaded caste.
- * MySQL is
- * read on the logging thread at login only. This
+ * MySQL is read on the logging thread. This
  * process hashes the 32 raw key bytes either way. The logging
  * thread matches the hash and writes the communication log. That
- * thread is the only one that holds the database connection. On
+ * thread is the only one that holds the database connection. A
+ * live session that has a team is checked about once a second.
+ * A missing membership row shuts that socket down. On
  * success a player login asks the simulation to place that account's
  * object, then this process sends one view HELLO, one snapshot, and
  * one actions message. A ruleset6 login whose belief_map flag is set
@@ -115,6 +116,7 @@
 #include <unistd.h>
 
 #include "belief.h"
+#include "bus.h"
 
 _Static_assert(sizeof(struct proto_frame) == 16, "proto_frame");
 _Static_assert(sizeof(struct proto_login_key) == 32, "login key");
@@ -183,6 +185,10 @@ struct conn_slot {
 	int agent;
 	uint16_t kind;
 	uint64_t user_id;
+	uint32_t login_type;
+	uint64_t login_id;
+	uint32_t team_id;
+	int team_gone;
 	int64_t activity;
 	uint64_t deadline;
 	uint8_t roster_n;
@@ -227,6 +233,7 @@ struct job_result {
 	uint8_t belief_map;
 	uint8_t login_type;
 	uint64_t login_id;
+	uint32_t team_id;
 	struct comm_member roster[COMM_ROSTER_CAP];
 	/* Set when accept is 0. A string literal. Never a key or a hash. */
 	const char *reason;
@@ -374,7 +381,8 @@ static void usage(void)
 	note(
 		"usage: communication --supervisor-fd 3 --control-fd 4 "
 		"[--map-fd 5] --listen-fd 6 --port PORT --database NAME "
-		"--catalog-id ID --config PATH\n");
+		"--catalog-id ID --config PATH "
+		"[--bus-read-fd N --bus-write-fd N]\n");
 }
 
 /* Four characters of a PROTO_FOURCC, in wire order. */
@@ -1022,34 +1030,36 @@ static int load_agent_profile(MYSQL *db, uint64_t agent_id, struct job_result *r
 	return 0;
 }
 
-/* The row is discarded. This phase does not publish or receive. */
-static void discard_team(MYSQL *db, uint8_t login_type, uint64_t login_id)
+/* 0 and *team_id set. 0 means this login is not on a team.
+ * -1 the statement failed. -2 the login is on more than one team.
+ * An id that does not fit the ring header is logged and stored as 0.
+ */
+static int load_team(MYSQL *db, uint8_t login_type, uint64_t login_id, uint32_t *team_id)
 {
 	MYSQL_STMT *st;
 	char sql[256];
 	MYSQL_BIND in[2];
 	MYSQL_BIND out;
-	unsigned char one = 0;
-	char one_null = 0;
+	uint64_t raw = 0;
+	uint64_t first = 0;
+	char raw_null = 0;
 	int fetch;
+	int rows = 0;
 	int n;
 
+	*team_id = 0;
 	n = snprintf(sql, sizeof sql,
-		"SELECT 1 FROM `%s`.team_member WHERE login_type = ? AND login_id = ? LIMIT 1",
+		"SELECT team_id FROM `%s`.team_member WHERE login_type = ? AND login_id = ? LIMIT 2",
 		game_database);
-	if (n < 0 || (size_t)n >= sizeof sql) {
-		note("team membership: sql\n");
-		return;
-	}
+	if (n < 0 || (size_t)n >= sizeof sql)
+		return -1;
 	st = mysql_stmt_init(db);
-	if (st == NULL) {
-		note("team membership: sql\n");
-		return;
-	}
+	if (st == NULL)
+		return -1;
 	if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0) {
 		note("team membership: errno %d\n", mysql_stmt_errno(st));
 		mysql_stmt_close(st);
-		return;
+		return -1;
 	}
 	memset(in, 0, sizeof in);
 	in[0].buffer_type = MYSQL_TYPE_TINY;
@@ -1059,22 +1069,50 @@ static void discard_team(MYSQL *db, uint8_t login_type, uint64_t login_id)
 	in[1].buffer = &login_id;
 	in[1].is_unsigned = 1;
 	memset(&out, 0, sizeof out);
-	out.buffer_type = MYSQL_TYPE_TINY;
-	out.buffer = &one;
+	out.buffer_type = MYSQL_TYPE_LONGLONG;
+	out.buffer = &raw;
 	out.is_unsigned = 1;
-	out.is_null = &one_null;
+	out.is_null = &raw_null;
 	if (mysql_stmt_bind_param(st, in) != 0 || mysql_stmt_bind_result(st, &out) != 0 ||
 	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
 		note("team membership: errno %d\n", mysql_stmt_errno(st));
 		mysql_stmt_close(st);
-		return;
+		return -1;
 	}
-	fetch = mysql_stmt_fetch(st);
-	if (fetch == 1)
-		note("team membership: errno %d\n", mysql_stmt_errno(st));
+	while (rows < 2) {
+		raw = 0;
+		raw_null = 0;
+		fetch = mysql_stmt_fetch(st);
+		if (fetch == MYSQL_NO_DATA)
+			break;
+		if (fetch == 1) {
+			note("team membership: errno %d\n", mysql_stmt_errno(st));
+			mysql_stmt_close(st);
+			return -1;
+		}
+		if (fetch != 0 && fetch != MYSQL_DATA_TRUNCATED) {
+			mysql_stmt_close(st);
+			return -1;
+		}
+		if (raw_null) {
+			mysql_stmt_close(st);
+			return -1;
+		}
+		if (rows == 0)
+			first = raw;
+		rows++;
+	}
 	mysql_stmt_close(st);
-	(void)one;
-	(void)one_null;
+	if (rows > 1)
+		return -2;
+	if (rows == 0)
+		return 0;
+	if (first == 0 || first > UINT32_MAX) {
+		note("team id does not fit\n");
+		return 0;
+	}
+	*team_id = (uint32_t)first;
+	return 0;
 }
 
 static int match_key(MYSQL *db, const char *hash, struct job_result *result)
@@ -1188,7 +1226,20 @@ static int match_key(MYSQL *db, const char *hash, struct job_result *result)
 	}
 	result->login_type = 1;
 	result->login_id = user_id;
-	discard_team(db, 1, user_id);
+	{
+		uint32_t team_id = 0;
+		int team = load_team(db, 1, user_id, &team_id);
+
+		if (team == -2) {
+			result->reason = "team membership";
+			return 0;
+		}
+		if (team != 0) {
+			result->reason = "database down";
+			return -1;
+		}
+		result->team_id = team_id;
+	}
 	if (log_event(db, "connection", 1, user_id, 0, 0) != 0) {
 		result->reason = "database down";
 		return -1;
@@ -1317,7 +1368,20 @@ static int match_agent(MYSQL *db, const char *hash, struct job_result *result)
 	}
 	result->login_type = 2;
 	result->login_id = agent_id;
-	discard_team(db, 2, agent_id);
+	{
+		uint32_t team_id = 0;
+		int team = load_team(db, 2, agent_id, &team_id);
+
+		if (team == -2) {
+			result->reason = "team membership";
+			return 0;
+		}
+		if (team != 0) {
+			result->reason = "database down";
+			return -1;
+		}
+		result->team_id = team_id;
+	}
 	if (log_event(db, "connection", 0, 0, 1, agent_id) != 0) {
 		result->reason = "database down";
 		return -1;
@@ -1583,6 +1647,140 @@ static int clear_active(MYSQL **db)
 	return 0;
 }
 
+/* One line when the read starts failing, and one when it works
+ * again. A failed read does not disconnect the sessions.
+ */
+static int team_scan_down;
+
+static void scan_teams(MYSQL **db)
+{
+	struct {
+		uint32_t slot;
+		uint32_t team_id;
+		uint32_t login_type;
+		uint64_t login_id;
+	} watch[PROTO_CONTROL_REGION_SESSION_CAP];
+	uint32_t n = 0;
+	uint32_t i;
+	MYSQL_STMT *st;
+	char sql[256];
+	int nw;
+
+	pthread_mutex_lock(&conn_mu);
+	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+		if (!conns[i].on || conns[i].down || conns[i].team_gone || conns[i].team_id == 0)
+			continue;
+		watch[n].slot = i;
+		watch[n].team_id = conns[i].team_id;
+		watch[n].login_type = conns[i].login_type;
+		watch[n].login_id = conns[i].login_id;
+		n++;
+	}
+	pthread_mutex_unlock(&conn_mu);
+	if (n == 0)
+		return;
+	if (db_live(db) != 0) {
+		if (!team_scan_down) {
+			note("team membership was not read\n");
+			team_scan_down = 1;
+		}
+		return;
+	}
+	nw = snprintf(sql, sizeof sql,
+		      "SELECT 1 FROM `%s`.team_member "
+		      "WHERE team_id = ? AND login_type = ? AND login_id = ? LIMIT 1",
+		      game_database);
+	if (nw < 0 || (size_t)nw >= sizeof sql) {
+		if (!team_scan_down) {
+			note("team membership was not read\n");
+			team_scan_down = 1;
+		}
+		return;
+	}
+	st = mysql_stmt_init(*db);
+	if (st == NULL || mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0) {
+		if (st != NULL)
+			mysql_stmt_close(st);
+		if (!team_scan_down) {
+			note("team membership was not read\n");
+			team_scan_down = 1;
+		}
+		return;
+	}
+	if (team_scan_down) {
+		note("team membership was read\n");
+		team_scan_down = 0;
+	}
+	for (i = 0; i < n; i++) {
+		MYSQL_BIND in[3];
+		MYSQL_BIND out;
+		uint64_t team_param;
+		unsigned char login_type;
+		uint64_t login_id;
+		unsigned char one = 0;
+		char one_null = 0;
+		int fetch;
+
+		team_param = watch[i].team_id;
+		login_type = (unsigned char)watch[i].login_type;
+		login_id = watch[i].login_id;
+		memset(in, 0, sizeof in);
+		in[0].buffer_type = MYSQL_TYPE_LONGLONG;
+		in[0].buffer = &team_param;
+		in[0].is_unsigned = 1;
+		in[1].buffer_type = MYSQL_TYPE_TINY;
+		in[1].buffer = &login_type;
+		in[1].is_unsigned = 1;
+		in[2].buffer_type = MYSQL_TYPE_LONGLONG;
+		in[2].buffer = &login_id;
+		in[2].is_unsigned = 1;
+		memset(&out, 0, sizeof out);
+		out.buffer_type = MYSQL_TYPE_TINY;
+		out.buffer = &one;
+		out.is_unsigned = 1;
+		out.is_null = &one_null;
+		if (mysql_stmt_bind_param(st, in) != 0 || mysql_stmt_bind_result(st, &out) != 0 ||
+		    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
+			if (!team_scan_down) {
+				note("team membership was not read\n");
+				team_scan_down = 1;
+			}
+			break;
+		}
+		fetch = mysql_stmt_fetch(st);
+		mysql_stmt_free_result(st);
+		if (fetch == 1) {
+			if (!team_scan_down) {
+				note("team membership was not read\n");
+				team_scan_down = 1;
+			}
+			break;
+		}
+		if (fetch == 0 || fetch == MYSQL_DATA_TRUNCATED)
+			continue;
+		if (fetch != MYSQL_NO_DATA)
+			break;
+		pthread_mutex_lock(&conn_mu);
+		if (conns[watch[i].slot].on && !conns[watch[i].slot].team_gone &&
+		    conns[watch[i].slot].team_id == watch[i].team_id &&
+		    conns[watch[i].slot].login_id == watch[i].login_id &&
+		    conns[watch[i].slot].fd >= 0) {
+			if (conns[watch[i].slot].reason != COMM_DISC_IDLE &&
+			    conns[watch[i].slot].reason != COMM_DISC_EXPIRY &&
+			    conns[watch[i].slot].reason != COMM_DISC_KICK)
+				conns[watch[i].slot].reason = COMM_DISC_ERROR;
+			conns[watch[i].slot].team_gone = 1;
+			shutdown(conns[watch[i].slot].fd, SHUT_RDWR);
+			conns[watch[i].slot].down = 1;
+			pthread_mutex_unlock(&conn_mu);
+			note("team membership is gone\n");
+		} else {
+			pthread_mutex_unlock(&conn_mu);
+		}
+	}
+	mysql_stmt_close(st);
+}
+
 static void *logging_thread(void *unused)
 {
 	MYSQL *db = NULL;
@@ -1599,16 +1797,35 @@ static void *logging_thread(void *unused)
 		struct job_result result;
 
 		pthread_mutex_lock(&job_mu);
-		while (!job_posted && !atomic_load(&comm_stop))
-			pthread_cond_wait(&job_cv, &job_mu);
-		if (!job_posted) {
-			pthread_mutex_unlock(&job_mu);
-			clear_active(&db);
-			if (db != NULL)
-				mysql_close(db);
-			mysql_thread_end();
-			atomic_store(&active_cleared, 1);
-			return NULL;
+		for (;;) {
+			while (!job_posted && !atomic_load(&comm_stop)) {
+				struct timespec ts;
+
+				if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+					pthread_cond_wait(&job_cv, &job_mu);
+					break;
+				}
+				ts.tv_sec += 1;
+				if (pthread_cond_timedwait(&job_cv, &job_mu, &ts) == ETIMEDOUT)
+					break;
+			}
+			if (job_posted)
+				break;
+			{
+				int stopping = atomic_load(&comm_stop);
+
+				pthread_mutex_unlock(&job_mu);
+				if (stopping) {
+					clear_active(&db);
+					if (db != NULL)
+						mysql_close(db);
+					mysql_thread_end();
+					atomic_store(&active_cleared, 1);
+					return NULL;
+				}
+				scan_teams(&db);
+				pthread_mutex_lock(&job_mu);
+			}
 		}
 		kind = job_kind;
 		reason = job_reason;
@@ -2746,6 +2963,10 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 				}
 				if (changed > 0)
 					dirty = 1;
+				if (slot >= 0)
+					(void)bus_publish((uint32_t)slot, &win, cells, shown, nshown,
+							  pubs, tail->pub_count, generation,
+							  tail->sim_tick);
 			}
 			memset(&snap, 0, sizeof snap);
 			snap.generation = generation;
@@ -3785,7 +4006,7 @@ static int take_commands(int fd, uint32_t session, uint32_t nbytes, uint32_t *se
 }
 
 static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_out,
-			struct belief_map *belief)
+			struct belief_map *belief, int *share_live)
 {
 	struct proto_frame frame;
 	struct proto_view_command cmd;
@@ -3886,6 +4107,8 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 			}
 		}
 		belief_frames_free(frames, count);
+		if (share_live != NULL)
+			*share_live = 1;
 		return TAKE_MAP;
 	}
 	if (frame.type == PROTO_VIEW_COMMANDS)
@@ -4110,6 +4333,10 @@ static int claim_slot(int fd, const struct job_result *result)
 		conns[i].agent = result->agent;
 		conns[i].kind = result->kind;
 		conns[i].user_id = result->account_id;
+		conns[i].login_type = result->login_type;
+		conns[i].login_id = result->login_id;
+		conns[i].team_id = result->team_id;
+		conns[i].team_gone = 0;
 		conns[i].activity = mono_sec();
 		conns[i].deadline = result->expires_unix;
 		conns[i].roster_n = 0;
@@ -4153,6 +4380,10 @@ static void release_slot(int slot)
 		conns[slot].agent = 0;
 		conns[slot].kind = 0;
 		conns[slot].user_id = 0;
+		conns[slot].login_type = 0;
+		conns[slot].login_id = 0;
+		conns[slot].team_id = 0;
+		conns[slot].team_gone = 0;
 		conns[slot].deadline = 0;
 		conns[slot].roster_n = 0;
 		memset(conns[slot].roster, 0, sizeof conns[slot].roster);
@@ -4167,6 +4398,8 @@ static void release_slot(int slot)
 		conns[slot].origin_gen = 0;
 	}
 	pthread_mutex_unlock(&conn_mu);
+	if (slot >= 0)
+		bus_unbind((uint32_t)slot);
 }
 
 /* An error on the way out does not replace a reason the idle
@@ -4510,6 +4743,41 @@ static struct belief_map *open_belief(const struct job_result *result)
 	return map;
 }
 
+struct team_push {
+	int fd;
+	struct belief_map *belief;
+	int live;
+};
+
+/* The client cache learns a teammate window only from a map frame.
+ * share_live stays clear until the login image has been sent, so a
+ * delta cannot arrive in the middle of that load.
+ */
+static int push_team_window(void *ctx, const struct proto_view6_window *win,
+			    uint64_t generation, uint64_t sim_tick)
+{
+	struct team_push *push = ctx;
+	struct belief_frame *frames = NULL;
+	uint32_t count = 0;
+	uint32_t i;
+
+	if (push == NULL || !push->live || push->belief == NULL)
+		return 0;
+	if (belief_encode_window(push->belief, win, generation, sim_tick, &frames, &count) != 0) {
+		belief_frames_free(frames, count);
+		note("team map was not sent\n");
+		return 0;
+	}
+	for (i = 0; i < count; i++) {
+		if (send_view(push->fd, frames[i].type, frames[i].bytes, frames[i].nbytes) != 0) {
+			belief_frames_free(frames, count);
+			return -1;
+		}
+	}
+	belief_frames_free(frames, count);
+	return 0;
+}
+
 static void handle_client(int fd)
 {
 	struct proto_frame frame;
@@ -4528,6 +4796,7 @@ static void handle_client(int fd)
 	int *view_base = NULL;
 	uint32_t seq = 0;
 	struct belief_map *belief = NULL;
+	struct team_push share;
 
 	tv.tv_sec = 5;
 	tv.tv_usec = 0;
@@ -4592,6 +4861,11 @@ static void handle_client(int fd)
 		return;
 	}
 	belief = open_belief(&result);
+	memset(&share, 0, sizeof share);
+	share.fd = fd;
+	share.belief = belief;
+	bus_bind((uint32_t)slot, result.login_type, result.login_id, result.team_id,
+		 belief != NULL);
 	if (game_map != NULL) {
 		if (!result.agent) {
 			struct proto_enter annex;
@@ -4643,7 +4917,27 @@ static void handle_client(int fd)
 			int nfds = 1;
 			int pr;
 			int taken;
+			int gone = 0;
 
+			pthread_mutex_lock(&conn_mu);
+			if ((uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP && conns[slot].on)
+				gone = conns[slot].team_gone;
+			pthread_mutex_unlock(&conn_mu);
+			if (gone) {
+				note_disc(slot, COMM_DISC_ERROR);
+				break;
+			}
+			if (belief != NULL) {
+				int changed = bus_apply((uint32_t)slot, belief, push_team_window,
+							&share);
+
+				if (changed < 0) {
+					note_disc(slot, COMM_DISC_ERROR);
+					break;
+				}
+				if (changed > 0)
+					(void)belief_flush(belief);
+			}
 			if (flush_says(fd, &say_sent) != 0) {
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
@@ -4684,7 +4978,8 @@ static void handle_client(int fd)
 			}
 			if ((pfd[0].revents & (POLLIN | POLLHUP)) == 0)
 				continue;
-			taken = take_command(fd, (uint32_t)slot, result.account_id, &seq, belief);
+			taken = take_command(fd, (uint32_t)slot, result.account_id, &seq, belief,
+					     &share.live);
 			if (taken == TAKE_CLOSED)
 				break;
 			if (taken == TAKE_HEARTBEAT) {
@@ -4999,6 +5294,8 @@ int main(int argc, char **argv)
 	int control = -1;
 	int mapfd = -1;
 	int listen_fd = -1;
+	int bus_read = -1;
+	int bus_write = -1;
 	const char *port = NULL;
 	const char *catalog_text = NULL;
 	const char *config_path = NULL;
@@ -5043,6 +5340,10 @@ int main(int argc, char **argv)
 			catalog_text = argv[++i];
 		} else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
 			config_path = argv[++i];
+		} else if (strcmp(argv[i], "--bus-read-fd") == 0 && i + 1 < argc) {
+			bus_read = need_fd(argv[++i]);
+		} else if (strcmp(argv[i], "--bus-write-fd") == 0 && i + 1 < argc) {
+			bus_write = need_fd(argv[++i]);
 		} else {
 			usage();
 			return 2;
@@ -5051,9 +5352,14 @@ int main(int argc, char **argv)
 	if (supervisor < 0 || control < 0 || listen_fd < 0 || port == NULL ||
 	    port[0] == '\0' || game_database == NULL || !ident_ok(game_database) ||
 	    catalog_text == NULL || parse_catalog(catalog_text, &catalog_id) != 0 ||
-	    config_path == NULL || config_path[0] == '\0') {
+	    config_path == NULL || config_path[0] == '\0' ||
+	    (bus_read < 0) != (bus_write < 0)) {
 		usage();
 		return 2;
+	}
+	if (bus_read >= 0 && bus_open(bus_read, bus_write) != 0) {
+		note("message ring was not opened\n");
+		return 1;
 	}
 	set_log_game(config_path);
 	note_build();

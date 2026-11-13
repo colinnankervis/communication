@@ -2,7 +2,7 @@ Communication daemon
 ====================
 
 The communication daemon is the public face of a game. The master
-spawns it as one half of a pair and tells it the port, the database,
+spawns it as one of the core_daemons and tells it the port, the database,
 and the file descriptors. It does not choose those itself. It does
 not detach, and it does not spawn further daemons. A line on
 stderr starts with the local time, `communication`, and the catalog config name from the `--config` file stem: `communication testgame5:`. The name is absent until that path is accepted.
