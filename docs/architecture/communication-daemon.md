@@ -187,27 +187,15 @@ frame for each applied action of this account in the published
 tick. A result is success or a gameplay failure. `PROTO_VIEW_REJECT`
 stays the admission failure and is not that record.
 
-A SAY frame is one spoken line. The payload is `proto_view_say`:
-`account_id`, `text_len` of 1 through 80, `name_len` of 1 through
-20, the text, and the name. `sizeof` is 112. Each counted text
-byte is printable ASCII. Each counted name byte is a letter or a
-digit. Bytes past `text_len` and past `name_len` are 0. The name
-is the speaker label on that line. The HELLO display name is a
-separate field and is not copied into this 20-byte name. The client sends
-`account_id` 0. This daemon writes the authenticated account,
-keeps the name bytes, and appends the record to a ring of 32.
-Each connection has its own eventfd. Posting a line writes 1 to
-every live connection's eventfd, and that connection's thread
-sends the record on its own socket. The speaker receives it too.
-A new connection starts at the current sequence, so it does not
-receive earlier lines. A thread that falls behind the ring skips
-to the oldest line still stored and stays connected. A bad
-length, a name byte that is not a letter or a digit, a non-zero
-tail, or a text byte that is not printable ASCII is
-`PROTO_VIEW_REJECT_BAD_FIELD` and closes the socket. A
-spoken line refreshes the idle clock and does not move the login
+A spoken line is `PROTO_VIEW_CHAT`. This daemon posts that payload
+unchanged on the comm→message ring and writes a returned copy to
+the destination socket. It does not read the scope. A bad length
+or a text byte that is not printable ASCII is
+`PROTO_VIEW_REJECT_BAD_FIELD` and closes the socket. A spoken
+line refreshes the idle clock and does not move the login
 deadline. It is not queued, it is not a ruleset action, and it is
 not written to the map or to `communication_log`.
+`docs/architecture/chat.md`.
 
 With a published map the connection thread polls the socket. About
 every 100 milliseconds, if the map generation it last sent has

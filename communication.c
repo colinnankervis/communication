@@ -67,10 +67,11 @@
  * This process dials the agent-control host and port named in the game
  * config and writes the same proto_gm_admin bytes on that TCP connection.
  * The reply is proto_gm_reply. The frame is not queued. A missing address
- * or a refused connection replies status 4 down. A SAY frame is a spoken
- * line. This process keeps a ring
- * of those lines and writes each one to every live connection. It
- * is not queued and it is not a ruleset action. A connection with
+ * or a refused connection replies status 4 down. A CHAT frame is a spoken
+ * line. This process writes the login display name and, for a whisper,
+ * the connected player's account, then posts the payload on
+ * comm→message. A returned copy is written to the destination socket.
+ * It is not queued and it is not a ruleset action. A connection with
  * no frame for 10 minutes, or past a player expiry deadline, is
  * shut down. An agent deadline stays 0, so only silence closes
  * that socket. The disconnect path logs why that socket ended.
@@ -106,7 +107,6 @@
 #include <string.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
-#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -138,7 +138,7 @@ enum {
 	TAKE_QUEUED = 1,
 	TAKE_REFUSED = 2,
 	TAKE_HEARTBEAT = 3,
-	TAKE_SAY = 4,
+	TAKE_CHAT = 4,
 	TAKE_GM = 5,
 	TAKE_MAP = 6
 };
@@ -179,7 +179,6 @@ struct comm_member {
 struct conn_slot {
 	int on;
 	int fd;
-	int say_fd;
 	int down;
 	int reason;
 	int agent;
@@ -213,6 +212,8 @@ struct conn_slot {
 	int32_t origin_x;
 	int32_t origin_y;
 	uint64_t origin_gen;
+	/* Profile display name, or the username when that name is empty. */
+	char display_name[PROTO_USERNAME_MAX + 1u];
 };
 
 struct job_result {
@@ -261,24 +262,6 @@ static struct job_result job_result;
 static pthread_mutex_t conn_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct conn_slot conns[PROTO_CONTROL_REGION_SESSION_CAP];
 static int threads_out;
-
-/* Spoken lines stay in this process. One sequence, a ring of the
- * newest lines, and a mutex that is never held with conn_mu.
- */
-#define SAY_RING 32u
-
-struct say_line {
-	uint64_t seq;
-	uint64_t account_id;
-	uint16_t text_len;
-	uint16_t name_len;
-	uint8_t text[PROTO_SAY_MAX];
-	uint8_t name[PROTO_SAY_NAME_MAX];
-};
-
-static pthread_mutex_t say_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct say_line say_ring[SAY_RING];
-static uint64_t say_seq;
 
 static struct proto_control_region *map_region(int fd)
 {
@@ -956,8 +939,6 @@ static int load_player_profile(MYSQL *db, uint64_t user_id, struct job_result *r
 	take_name(result, name, name_len, name_null);
 	if (!flag_null && flag == 1)
 		result->belief_map = 1;
-	if (result->belief_map == 1)
-		fill_login_name(db, user_id, result);
 	return 0;
 }
 
@@ -1224,6 +1205,7 @@ static int match_key(MYSQL *db, const char *hash, struct job_result *result)
 		result->reason = "database down";
 		return -1;
 	}
+	fill_login_name(db, user_id, result);
 	result->login_type = 1;
 	result->login_id = user_id;
 	{
@@ -3582,140 +3564,124 @@ static int enqueue_command(uint32_t session_index, const struct proto_action *in
 	return 0;
 }
 
-/* text_len is 1..PROTO_SAY_MAX. Counted text bytes are printable
- * ASCII. name_len is 1..PROTO_SAY_NAME_MAX. Counted name bytes are
- * letters or digits. Bytes past each length are 0. account_id is
- * ignored.
- */
-static int say_name_byte(uint8_t c)
+static int chat_pad_clear(const char *field, uint8_t n, size_t cap)
 {
-	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-	       (c >= '0' && c <= '9');
-}
+	size_t i;
 
-static int say_ok(const struct proto_view_say *said)
-{
-	uint16_t i;
-
-	if (said->text_len == 0 || said->text_len > PROTO_SAY_MAX ||
-	    said->name_len == 0 || said->name_len > PROTO_SAY_NAME_MAX)
+	if (n > cap)
 		return 0;
-	for (i = 0; i < said->text_len; i++) {
-		if (said->text[i] < 0x20u || said->text[i] > 0x7eu)
-			return 0;
-	}
-	for (; i < PROTO_SAY_MAX; i++) {
-		if (said->text[i] != 0)
-			return 0;
-	}
-	for (i = 0; i < said->name_len; i++) {
-		if (!say_name_byte(said->name[i]))
-			return 0;
-	}
-	for (; i < PROTO_SAY_NAME_MAX; i++) {
-		if (said->name[i] != 0)
+	for (i = n; i < cap; i++) {
+		if (field[i] != '\0')
 			return 0;
 	}
 	return 1;
 }
 
-/* One write wakes that connection. EAGAIN still leaves the line in
- * the ring. The 100ms poll flushes it.
+/* text_len matches the byte count. Counted text bytes are printable
+ * ASCII. name and target_name use the profile shape. Team and world
+ * leave the whisper fields empty. Whisper names a display name.
  */
-static void poke_says(void)
+static int chat_ok(const unsigned char *raw, uint32_t nbytes)
+{
+	struct proto_chat chat;
+	uint16_t i;
+
+	if (raw == NULL || nbytes < sizeof chat || nbytes > sizeof chat + PROTO_CHAT_MAX)
+		return 0;
+	memcpy(&chat, raw, sizeof chat);
+	if (chat.reserved1 != 0 || chat.reserved2 != 0)
+		return 0;
+	for (i = 0; i < sizeof chat.reserved0; i++) {
+		if (chat.reserved0[i] != 0)
+			return 0;
+	}
+	if (chat.name_len > PROTO_USERNAME_MAX || chat.target_len > PROTO_USERNAME_MAX)
+		return 0;
+	if (!chat_pad_clear(chat.name, chat.name_len, sizeof chat.name) ||
+	    !chat_pad_clear(chat.target_name, chat.target_len, sizeof chat.target_name))
+		return 0;
+	if (chat.name_len > 0 && !name_ok(chat.name, chat.name_len))
+		return 0;
+	if (chat.scope != PROTO_CHAT_TEAM && chat.scope != PROTO_CHAT_WORLD &&
+	    chat.scope != PROTO_CHAT_WHISPER)
+		return 0;
+	if (chat.scope == PROTO_CHAT_WHISPER) {
+		if (chat.target_len == 0 || !name_ok(chat.target_name, chat.target_len))
+			return 0;
+	} else if (chat.target != 0 || chat.target_len != 0)
+		return 0;
+	if (chat.text_len == 0 || (uint32_t)sizeof chat + (uint32_t)chat.text_len != nbytes)
+		return 0;
+	for (i = 0; i < chat.text_len; i++) {
+		uint8_t c = raw[sizeof chat + i];
+
+		if (c < 0x20u || c > 0x7eu)
+			return 0;
+	}
+	return 1;
+}
+
+/* 0 and *account set when one connected player has this display name. */
+static int chat_player(const char *name, uint8_t name_len, uint64_t *account)
 {
 	uint32_t i;
+	int found = 0;
+	uint64_t id = 0;
 
+	if (name == NULL || account == NULL || name_len == 0)
+		return -1;
 	pthread_mutex_lock(&conn_mu);
 	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
-		uint64_t one = 1;
-
-		if (!conns[i].on || conns[i].say_fd <= 0)
+		if (!conns[i].on || conns[i].login_type != 1u)
 			continue;
-		for (;;) {
-			ssize_t n = write(conns[i].say_fd, &one, sizeof one);
+		if (strlen(conns[i].display_name) != name_len)
+			continue;
+		if (memcmp(conns[i].display_name, name, name_len) != 0)
+			continue;
+		found++;
+		id = conns[i].login_id;
+	}
+	pthread_mutex_unlock(&conn_mu);
+	if (found != 1)
+		return -1;
+	*account = id;
+	return 0;
+}
 
-			if (n < 0 && errno == EINTR)
-				continue;
-			break;
-		}
+/* The authenticated label replaces whatever the client wrote. */
+static void chat_stamp(uint32_t session, struct proto_chat *chat)
+{
+	size_t n;
+
+	if (chat == NULL || session >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return;
+	pthread_mutex_lock(&conn_mu);
+	n = strlen(conns[session].display_name);
+	if (conns[session].on && n > 0 && n <= PROTO_USERNAME_MAX) {
+		memset(chat->name, 0, sizeof chat->name);
+		memcpy(chat->name, conns[session].display_name, n);
+		chat->name_len = (uint8_t)n;
 	}
 	pthread_mutex_unlock(&conn_mu);
 }
 
-static void publish_say(uint64_t account, const uint8_t *text, uint16_t text_len,
-			const uint8_t *name, uint16_t name_len)
-{
-	struct say_line *line;
-
-	pthread_mutex_lock(&say_mu);
-	say_seq++;
-	line = &say_ring[say_seq % SAY_RING];
-	line->seq = say_seq;
-	line->account_id = account;
-	line->text_len = text_len;
-	line->name_len = name_len;
-	memset(line->text, 0, sizeof line->text);
-	memset(line->name, 0, sizeof line->name);
-	if (text_len > 0 && text_len <= PROTO_SAY_MAX)
-		memcpy(line->text, text, text_len);
-	if (name != NULL && name_len > 0 && name_len <= PROTO_SAY_NAME_MAX)
-		memcpy(line->name, name, name_len);
-	pthread_mutex_unlock(&say_mu);
-	poke_says();
-}
-
-/* Send every line this connection has not sent. A gap larger than
- * the ring jumps to the oldest line still stored. The socket stays
- * up. say_mu is not held across the write.
+/* Write every returned chat record waiting for this session.
+ * A record that does not fit ends the connection.
  */
-static int flush_says(int fd, uint64_t *sent)
+static int flush_chat(int fd, uint32_t slot)
 {
-	for (;;) {
-		struct proto_view_say body;
-		uint64_t next;
-		uint64_t newest;
+	unsigned char buf[sizeof(struct proto_chat) + PROTO_CHAT_MAX];
 
-		pthread_mutex_lock(&say_mu);
-		newest = say_seq;
-		if (*sent >= newest) {
-			pthread_mutex_unlock(&say_mu);
+	for (;;) {
+		uint32_t n = 0;
+		int rc = bus_take_chat(slot, buf, sizeof buf, &n);
+
+		if (rc == 0)
 			return 0;
-		}
-		if (newest >= SAY_RING) {
-			uint64_t oldest = newest - SAY_RING + 1u;
-
-			if (*sent + 1u < oldest)
-				*sent = oldest - 1u;
-		}
-		next = *sent + 1u;
-		if (say_ring[next % SAY_RING].seq != next) {
-			*sent = next;
-			pthread_mutex_unlock(&say_mu);
-			continue;
-		}
-		memset(&body, 0, sizeof body);
-		body.account_id = say_ring[next % SAY_RING].account_id;
-		body.text_len = say_ring[next % SAY_RING].text_len;
-		body.name_len = say_ring[next % SAY_RING].name_len;
-		memcpy(body.text, say_ring[next % SAY_RING].text, PROTO_SAY_MAX);
-		memcpy(body.name, say_ring[next % SAY_RING].name, PROTO_SAY_NAME_MAX);
-		pthread_mutex_unlock(&say_mu);
-		if (send_view(fd, PROTO_VIEW_SAY, &body, (uint32_t)sizeof body) != 0)
+		if (rc < 0)
 			return -1;
-		*sent = next;
-	}
-}
-
-static void drain_say_fd(int efd)
-{
-	for (;;) {
-		uint64_t n;
-		ssize_t got = read(efd, &n, sizeof n);
-
-		if (got < 0 && errno == EINTR)
-			continue;
-		return;
+		if (send_view(fd, (uint16_t)PROTO_VIEW_CHAT, buf, n) != 0)
+			return -1;
 	}
 }
 
@@ -3723,7 +3689,7 @@ static void drain_say_fd(int efd)
  * or at least one entry of a command bundle. TAKE_REFUSED:
  * NOT_ALLOWED or BUSY was sent and nothing was queued.
  * TAKE_HEARTBEAT: an empty activity frame. It is not queued.
- * TAKE_SAY: one spoken line was stored. It is not queued.
+ * TAKE_CHAT: one spoken line was posted. It is not queued.
  * -1 ends the connection. A bad frame or a full queue with nothing
  * queued does that after the rejection is written, when the write
  * succeeds. BUSY leaves the socket up.
@@ -4038,18 +4004,33 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 			__atomic_store_n(&control_region->reserved1, 1u, __ATOMIC_RELEASE);
 		return TAKE_HEARTBEAT;
 	}
-	if (frame.type == PROTO_VIEW_SAY) {
-		struct proto_view_say said;
+	if (frame.type == (uint16_t)PROTO_VIEW_CHAT) {
+		unsigned char raw[sizeof(struct proto_chat) + PROTO_CHAT_MAX];
 
-		memset(&said, 0, sizeof said);
-		if (frame.nbytes != sizeof said ||
-		    read_full(fd, &said, sizeof said) != 0 ||
-		    !say_ok(&said)) {
+		if (frame.nbytes < sizeof(struct proto_chat) ||
+		    frame.nbytes > sizeof raw ||
+		    read_full(fd, raw, frame.nbytes) != 0 ||
+		    !chat_ok(raw, frame.nbytes)) {
 			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
 			return -1;
 		}
-		publish_say(actor, said.text, said.text_len, said.name, said.name_len);
-		return TAKE_SAY;
+		{
+			struct proto_chat chat;
+
+			memcpy(&chat, raw, sizeof chat);
+			if (chat.scope == PROTO_CHAT_WHISPER) {
+				uint64_t account = 0;
+
+				if (chat_player(chat.target_name, chat.target_len, &account) != 0)
+					return TAKE_CHAT;
+				chat.target = account;
+			}
+			chat_stamp(session, &chat);
+			memcpy(raw, &chat, sizeof chat);
+		}
+		(void)actor;
+		bus_post_chat(session, raw, frame.nbytes);
+		return TAKE_CHAT;
 	}
 	if (frame.type == PROTO_VIEW_GM) {
 		struct proto_gm_admin body;
@@ -4324,11 +4305,6 @@ static int claim_slot(int fd, const struct job_result *result)
 			continue;
 		conns[i].on = 1;
 		conns[i].fd = fd;
-		{
-			int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-
-			conns[i].say_fd = efd < 0 ? -1 : efd;
-		}
 		conns[i].down = 0;
 		conns[i].reason = COMM_DISC_CLIENT;
 		conns[i].agent = result->agent;
@@ -4351,6 +4327,11 @@ static int claim_slot(int fd, const struct job_result *result)
 		conns[i].origin_x = 0;
 		conns[i].origin_y = 0;
 		conns[i].origin_gen = 0;
+		memset(conns[i].display_name, 0, sizeof conns[i].display_name);
+		if (result->name_len > 0 && result->name_len <= PROTO_USERNAME_MAX)
+			memcpy(conns[i].display_name, result->display_name, result->name_len);
+		else if (result->store_len > 0 && result->store_len <= PROTO_USERNAME_MAX)
+			memcpy(conns[i].display_name, result->store_name, result->store_len);
 		if (result->roster_n > 0 && result->roster_n <= COMM_ROSTER_CAP) {
 			conns[i].roster_n = result->roster_n;
 			memcpy(conns[i].roster, result->roster,
@@ -4369,13 +4350,8 @@ static void release_slot(int slot)
 		return;
 	pthread_mutex_lock(&conn_mu);
 	if ((uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP && conns[slot].on) {
-		int efd = conns[slot].say_fd;
-
 		conns[slot].on = 0;
 		conns[slot].fd = -1;
-		conns[slot].say_fd = -1;
-		if (efd > 0)
-			close(efd);
 		conns[slot].down = 0;
 		conns[slot].reason = COMM_DISC_CLIENT;
 		conns[slot].agent = 0;
@@ -4397,6 +4373,7 @@ static void release_slot(int slot)
 		conns[slot].origin_x = 0;
 		conns[slot].origin_y = 0;
 		conns[slot].origin_gen = 0;
+		memset(conns[slot].display_name, 0, sizeof conns[slot].display_name);
 	}
 	pthread_mutex_unlock(&conn_mu);
 	if (slot >= 0)
@@ -4790,8 +4767,6 @@ static void handle_client(int fd)
 	int rd;
 	int slot = -1;
 	int entered = 0;
-	int say_fd = -1;
-	uint64_t say_sent = 0;
 	uint64_t sent_gen = 0;
 	int have_base = 0;
 	int *view_base = NULL;
@@ -4907,15 +4882,8 @@ static void handle_client(int fd)
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
-		pthread_mutex_lock(&conn_mu);
-		say_fd = conns[slot].say_fd;
-		pthread_mutex_unlock(&conn_mu);
-		pthread_mutex_lock(&say_mu);
-		say_sent = say_seq;
-		pthread_mutex_unlock(&say_mu);
 		for (;;) {
-			struct pollfd pfd[2];
-			int nfds = 1;
+			struct pollfd pfd;
 			int pr;
 			int taken;
 			int gone = 0;
@@ -4939,20 +4907,14 @@ static void handle_client(int fd)
 				if (changed > 0)
 					(void)belief_flush(belief);
 			}
-			if (flush_says(fd, &say_sent) != 0) {
+			if (flush_chat(fd, (uint32_t)slot) != 0) {
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
 			}
-			pfd[0].fd = fd;
-			pfd[0].events = POLLIN;
-			pfd[0].revents = 0;
-			if (say_fd > 0) {
-				pfd[1].fd = say_fd;
-				pfd[1].events = POLLIN;
-				pfd[1].revents = 0;
-				nfds = 2;
-			}
-			pr = poll(pfd, (nfds_t)nfds, COMM_WATCH_MS);
+			pfd.fd = fd;
+			pfd.events = POLLIN;
+			pfd.revents = 0;
+			pr = poll(&pfd, 1, COMM_WATCH_MS);
 			if (pr < 0) {
 				if (errno == EINTR)
 					continue;
@@ -4964,20 +4926,13 @@ static void handle_client(int fd)
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
 			}
-			if (nfds == 2 && (pfd[1].revents & (POLLIN | POLLERR | POLLHUP))) {
-				drain_say_fd(say_fd);
-				if (flush_says(fd, &say_sent) != 0) {
-					note_disc(slot, COMM_DISC_ERROR);
-					break;
-				}
-			}
 			if (pr == 0)
 				continue;
-			if (pfd[0].revents & (POLLERR | POLLNVAL)) {
+			if (pfd.revents & (POLLERR | POLLNVAL)) {
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
 			}
-			if ((pfd[0].revents & (POLLIN | POLLHUP)) == 0)
+			if ((pfd.revents & (POLLIN | POLLHUP)) == 0)
 				continue;
 			taken = take_command(fd, (uint32_t)slot, result.account_id, &seq, belief,
 					     &share.live);
@@ -4991,7 +4946,7 @@ static void handle_client(int fd)
 					submit_job(JOB_TOUCH, NULL, result.account_id, 0, NULL);
 				continue;
 			}
-			if (taken == TAKE_SAY || taken == TAKE_GM || taken == TAKE_MAP) {
+			if (taken == TAKE_CHAT || taken == TAKE_GM || taken == TAKE_MAP) {
 				note_activity(slot, 0);
 				continue;
 			}
