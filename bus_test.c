@@ -213,5 +213,69 @@ int main(void)
 	belief_free(sibling);
 	belief_free(other);
 	belief_free(clear);
+	{
+		struct proto_chat chat;
+		unsigned char raw[sizeof chat + 2];
+		unsigned char back[sizeof(struct proto_msg_chat_dest) + sizeof raw];
+		unsigned char got[sizeof raw];
+		struct proto_msg_chat_dest dest;
+		uint32_t got_n = 0;
+		int pulls;
+
+		memset(&chat, 0, sizeof chat);
+		chat.from_account = 2;
+		chat.scope = PROTO_CHAT_TEAM;
+		chat.text_len = 2;
+		memcpy(raw, &chat, sizeof chat);
+		memcpy(raw + sizeof chat, "hi", 2);
+		expect(bus_post_chat(0, raw, sizeof raw) == 0, "post chat");
+		type = 0;
+		for (pulls = 0; pulls < 4; pulls++) {
+			rc = wait_pull(outbound.mem, &type, &team, payload, &length);
+			if (rc == 1 && type == PROTO_MSG_TYPE_CHAT)
+				break;
+		}
+		expect(rc == 1 && type == PROTO_MSG_TYPE_CHAT, "outbound chat");
+		expect(length == sizeof raw && memcmp(payload, raw, sizeof raw) == 0,
+		       "chat posted unchanged");
+		memset(&dest, 0, sizeof dest);
+		dest.dest_type = 1;
+		dest.dest_id = 3;
+		memcpy(back, &dest, sizeof dest);
+		memcpy(back + sizeof dest, raw, sizeof raw);
+		expect(proto_msg_post(inbound.mem, PROTO_MSG_TYPE_CHAT, 1, back,
+				      (uint32_t)sizeof dest + (uint32_t)sizeof raw) == 0,
+		       "return chat");
+		got_n = 0;
+		rc = 0;
+		for (pulls = 0; pulls < 50 && rc == 0; pulls++) {
+			struct timespec pause;
+
+			rc = bus_take_chat(2, got, sizeof got, &got_n);
+			pause.tv_sec = 0;
+			pause.tv_nsec = 1000000L;
+			nanosleep(&pause, NULL);
+		}
+		expect(rc == 1 && got_n == sizeof raw && memcmp(got, raw, sizeof raw) == 0,
+		       "login 3 receives the chat");
+		expect(bus_take_chat(0, got, sizeof got, &got_n) == 0, "speaker has no copy");
+		expect(bus_take_chat(3, got, sizeof got, &got_n) == 0, "other login has no copy");
+		dest.dest_type = 0;
+		dest.dest_id = 0;
+		memcpy(back, &dest, sizeof dest);
+		expect(proto_msg_post(inbound.mem, PROTO_MSG_TYPE_CHAT, 0, back,
+				      (uint32_t)sizeof dest + (uint32_t)sizeof raw) == 0,
+		       "world chat");
+		rc = 0;
+		for (pulls = 0; pulls < 50 && rc == 0; pulls++) {
+			struct timespec pause;
+
+			rc = bus_take_chat(3, got, sizeof got, &got_n);
+			pause.tv_sec = 0;
+			pause.tv_nsec = 1000000L;
+			nanosleep(&pause, NULL);
+		}
+		expect(rc == 1 && got_n == sizeof raw, "flag-clear session receives world");
+	}
 	return failed ? 1 : 0;
 }

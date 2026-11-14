@@ -29,9 +29,13 @@ struct bus_slot {
 	unsigned char *inbox[BUS_INBOX];
 	uint32_t inbox_len[BUS_INBOX];
 	uint32_t inbox_n;
+	unsigned char *chat[BUS_INBOX];
+	uint32_t chat_len[BUS_INBOX];
+	uint32_t chat_n;
 };
 
 struct bus_out {
+	uint32_t type;
 	uint32_t team_id;
 	uint32_t length;
 	unsigned char *bytes;
@@ -62,6 +66,8 @@ static void slot_clear(struct bus_slot *slot)
 
 	for (i = 0; i < slot->inbox_n; i++)
 		free(slot->inbox[i]);
+	for (i = 0; i < slot->chat_n; i++)
+		free(slot->chat[i]);
 	memset(slot, 0, sizeof *slot);
 }
 
@@ -79,6 +85,23 @@ static int enqueue_inbox(struct bus_slot *slot, const unsigned char *payload, ui
 	slot->inbox[slot->inbox_n] = copy;
 	slot->inbox_len[slot->inbox_n] = length;
 	slot->inbox_n++;
+	return 0;
+}
+
+static int enqueue_chat(struct bus_slot *slot, const unsigned char *payload, uint32_t length)
+{
+	unsigned char *copy;
+
+	if (slot->chat_n >= BUS_INBOX)
+		return -1;
+	copy = malloc(length == 0 ? 1 : length);
+	if (copy == NULL)
+		return -1;
+	if (length != 0)
+		memcpy(copy, payload, length);
+	slot->chat[slot->chat_n] = copy;
+	slot->chat_len[slot->chat_n] = length;
+	slot->chat_n++;
 	return 0;
 }
 
@@ -105,6 +128,46 @@ static void deliver(const unsigned char *payload, uint32_t length, uint32_t team
 		    slot->login_id == route.source_id)
 			continue;
 		(void)enqueue_inbox(slot, payload, length);
+	}
+	pthread_mutex_unlock(&bus_mu);
+}
+
+/* dest 0 addresses every bound session. Any other dest matches one login.
+ * The bytes queued are the chat record, without the destination header.
+ */
+static void deliver_chat(const unsigned char *payload, uint32_t length)
+{
+	struct proto_msg_chat_dest dest;
+	struct proto_chat chat;
+	const unsigned char *body;
+	uint32_t body_n;
+	uint32_t i;
+
+	if (length < sizeof dest + sizeof chat)
+		return;
+	memcpy(&dest, payload, sizeof dest);
+	body = payload + sizeof dest;
+	body_n = length - (uint32_t)sizeof dest;
+	if (body_n < sizeof chat || body_n > sizeof chat + PROTO_CHAT_MAX)
+		return;
+	memcpy(&chat, body, sizeof chat);
+	if (chat.reserved1 != 0 || chat.reserved2 != 0 ||
+	    (uint32_t)sizeof chat + (uint32_t)chat.text_len != body_n)
+		return;
+	pthread_mutex_lock(&bus_mu);
+	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+		struct bus_slot *slot = &slots[i];
+		int match;
+
+		if (!slot->on)
+			continue;
+		if (dest.dest_type == 0 && dest.dest_id == 0)
+			match = 1;
+		else
+			match = slot->login_type == dest.dest_type &&
+				slot->login_id == dest.dest_id;
+		if (match)
+			(void)enqueue_chat(slot, body, body_n);
 	}
 	pthread_mutex_unlock(&bus_mu);
 }
@@ -139,8 +202,8 @@ static void *bus_main(void *unused)
 		}
 		pthread_mutex_unlock(&bus_mu);
 		if (have) {
-			(void)proto_msg_post(write_ring, PROTO_MSG_TYPE_VIEWPORT, item.team_id,
-					     item.bytes, item.length);
+			(void)proto_msg_post(write_ring, item.type, item.team_id, item.bytes,
+					     item.length);
 			free(item.bytes);
 		}
 		for (;;) {
@@ -156,6 +219,10 @@ static void *bus_main(void *unused)
 				break;
 			if (rc < 0)
 				continue;
+			if (type == PROTO_MSG_TYPE_CHAT) {
+				deliver_chat(payload, length);
+				continue;
+			}
 			if (type != PROTO_MSG_TYPE_VIEWPORT || team == 0)
 				continue;
 			deliver(payload, length, team);
@@ -330,6 +397,7 @@ int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 	if (out_n < BUS_OUT) {
 		uint32_t at = (out_head + out_n) % BUS_OUT;
 
+		outq[at].type = PROTO_MSG_TYPE_VIEWPORT;
 		outq[at].team_id = team_id;
 		outq[at].length = length;
 		outq[at].bytes = packed;
@@ -426,4 +494,81 @@ int bus_apply(uint32_t slot, struct belief_map *belief,
 	if (bad)
 		return -1;
 	return changed;
+}
+
+int bus_post_chat(uint32_t slot, const void *payload, uint32_t length)
+{
+	unsigned char *packed;
+	uint32_t team_id;
+
+	if (!bus_on || payload == NULL || length == 0 ||
+	    slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return 0;
+	if (length > PROTO_MSG_SLOT - sizeof(struct proto_msg_slot))
+		return 0;
+	pthread_mutex_lock(&bus_mu);
+	if (!slots[slot].on) {
+		pthread_mutex_unlock(&bus_mu);
+		return 0;
+	}
+	team_id = slots[slot].team_id;
+	pthread_mutex_unlock(&bus_mu);
+	packed = malloc(length);
+	if (packed == NULL)
+		return 0;
+	memcpy(packed, payload, length);
+	pthread_mutex_lock(&bus_mu);
+	if (!slots[slot].on) {
+		pthread_mutex_unlock(&bus_mu);
+		free(packed);
+		return 0;
+	}
+	if (out_n < BUS_OUT) {
+		uint32_t at = (out_head + out_n) % BUS_OUT;
+
+		outq[at].type = PROTO_MSG_TYPE_CHAT;
+		outq[at].team_id = team_id;
+		outq[at].length = length;
+		outq[at].bytes = packed;
+		out_n++;
+		packed = NULL;
+		pthread_cond_signal(&bus_cv);
+	}
+	pthread_mutex_unlock(&bus_mu);
+	free(packed);
+	return 0;
+}
+
+int bus_take_chat(uint32_t slot, void *out, uint32_t cap, uint32_t *length)
+{
+	unsigned char *copy;
+	uint32_t n;
+	uint32_t i;
+
+	if (length == NULL || !bus_on || slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return 0;
+	pthread_mutex_lock(&bus_mu);
+	if (!slots[slot].on || slots[slot].chat_n == 0) {
+		pthread_mutex_unlock(&bus_mu);
+		return 0;
+	}
+	copy = slots[slot].chat[0];
+	n = slots[slot].chat_len[0];
+	for (i = 1; i < slots[slot].chat_n; i++) {
+		slots[slot].chat[i - 1] = slots[slot].chat[i];
+		slots[slot].chat_len[i - 1] = slots[slot].chat_len[i];
+	}
+	slots[slot].chat_n--;
+	slots[slot].chat[slots[slot].chat_n] = NULL;
+	slots[slot].chat_len[slots[slot].chat_n] = 0;
+	pthread_mutex_unlock(&bus_mu);
+	if (n > cap || out == NULL) {
+		free(copy);
+		return -1;
+	}
+	if (n != 0)
+		memcpy(out, copy, n);
+	free(copy);
+	*length = n;
+	return 1;
 }

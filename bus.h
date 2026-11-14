@@ -49,4 +49,14 @@ int bus_apply(uint32_t slot, struct belief_map *belief,
 			       uint64_t generation, uint64_t sim_tick),
 	      void *ctx);
 
+/* Post a client chat record unchanged. team_id is this session's
+ * team and may be 0. A full ring drops the copy. Returns 0.
+ */
+int bus_post_chat(uint32_t slot, const void *payload, uint32_t length);
+
+/* 1 copied one returned chat record. 0 the inbox is empty.
+ * -1 the record did not fit and was discarded.
+ */
+int bus_take_chat(uint32_t slot, void *out, uint32_t cap, uint32_t *length);
+
 #endif
