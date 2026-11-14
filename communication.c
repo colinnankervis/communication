@@ -2961,12 +2961,13 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 					free(image);
 					return -1;
 				}
-				if (changed > 0)
+				if (changed > 0) {
 					dirty = 1;
-				if (slot >= 0)
-					(void)bus_publish((uint32_t)slot, &win, cells, shown, nshown,
-							  pubs, tail->pub_count, generation,
-							  tail->sim_tick);
+					if (slot >= 0)
+						(void)bus_publish((uint32_t)slot, &win, cells, shown,
+								  nshown, pubs, tail->pub_count,
+								  generation, tail->sim_tick);
+				}
 			}
 			memset(&snap, 0, sizeof snap);
 			snap.generation = generation;

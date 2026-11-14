@@ -34,7 +34,7 @@ Two rings per game are shared by all teams. The master creates them when its rol
 The login SELECT is `team_id` with `LIMIT 2`, for both flag values. No row stores team 0 and the login continues. One row stores that id. Two rows fail the login with reason `team membership` and write no denial. A SQL error fails the login as the database being down. An id of 0, or an id that does not fit a uint32, is logged as `team id does not fit` and stored as 0. That login does not publish.
 
 If the belief map is set and the login is a team member:
-- after each local actor merge, including a merge that changed nothing, publish that viewport (`team_id` in the header) to the comm→message ring,
+- after each local actor merge that changes the image, publish that viewport (`team_id` in the header) to the comm→message ring. A clock tick alone does not publish. A second body on the same cell does not publish that window again.
 - on receipt from the message→comm ring, merge it into the local belief map when this session's team matches.
 
 Same-login sibling sessions are updated in this process at publish time. A received viewport is not published again. Affordances and cargo are not put on the ring. A changed receipt is flushed when `flush=on`. After this session has answered a map request, that window is also sent as a `MAP_DELTA`, so the client's cache updates while it stays connected. The login image is not interrupted by that delta.
