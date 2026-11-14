@@ -93,6 +93,32 @@ static void test_merge_and_file(void)
 	       "drop in window");
 	expect(belief_object_count(map) == 1, "near object dropped");
 	expect(belief_objects(map)[0].object_id == 12, "far object remains");
+	fill_window(&win, cells, 18, 18, 20, 20, 7, 6, 4);
+	expect(belief_merge(map, &win, cells, PROTO_VIEW6_CELLS, &far_obj, 1, NULL, 0, 9, 9) == 0,
+	       "clock alone");
+	expect(belief_generation(map) == 9 && belief_sim_tick(map) == 9, "clock stored");
+	expect(belief_object_count(map) == 1 && belief_objects(map)[0].object_id == 12,
+	       "clock keeps the object");
+	expect(at(map, 18, 18)->terrain_id == 6 && at(map, 18, 18)->watermark == 4, "clock keeps the cell");
+	{
+		struct proto_map5_pub pub;
+		uint16_t name_len = 0;
+		const uint8_t *stored;
+
+		memset(&pub, 0, sizeof pub);
+		pub.object_id = 12;
+		pub.name_len = 4;
+		memcpy(pub.name, "hall", 4);
+		expect(belief_merge(map, &win, cells, PROTO_VIEW6_CELLS, &far_obj, 1, &pub, 1, 9,
+				    9) == 1,
+		       "name change");
+		stored = belief_object_name(map, 0, &name_len);
+		expect(stored != NULL && name_len == 4 && memcmp(stored, "hall", 4) == 0,
+		       "stored name");
+		expect(belief_merge(map, &win, cells, PROTO_VIEW6_CELLS, &far_obj, 1, &pub, 1, 10,
+				    10) == 0,
+		       "same name");
+	}
 	expect(belief_set_file(map, 0, "Ada", "world.str", 1) == 0, "player path");
 	path = belief_path(map);
 	expect(path != NULL && strstr(path, "/players/Ada/world.str") != NULL, "player file");

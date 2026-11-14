@@ -144,6 +144,27 @@ const struct proto_map_object *belief_objects(const struct belief_map *map)
 	return map == NULL ? NULL : map->objects;
 }
 
+uint64_t belief_generation(const struct belief_map *map)
+{
+	return map == NULL ? 0u : map->generation;
+}
+
+uint64_t belief_sim_tick(const struct belief_map *map)
+{
+	return map == NULL ? 0u : map->sim_tick;
+}
+
+const uint8_t *belief_object_name(const struct belief_map *map, uint32_t index, uint16_t *len)
+{
+	if (len != NULL)
+		*len = 0;
+	if (map == NULL || index >= map->object_count)
+		return NULL;
+	if (len != NULL)
+		*len = map->name_len[index];
+	return map->name[index];
+}
+
 const char *belief_path(const struct belief_map *map)
 {
 	if (map == NULL || map->path[0] == '\0')
@@ -605,24 +626,35 @@ static void drop_object(struct belief_map *map, uint32_t index)
 	map->object_count = last;
 }
 
-static void copy_pub_name(struct belief_map *map, uint32_t index,
+/* 1 when the stored name differs. The same bytes are not a change.
+ * A missing publication clears a name that was present.
+ */
+static int copy_pub_name(struct belief_map *map, uint32_t index,
 			  const struct proto_map5_pub *pubs, uint32_t npubs)
 {
 	uint32_t i;
+	uint16_t len = 0;
+	const char *text = NULL;
 
-	map->name_len[index] = 0;
-	memset(map->name[index], 0, PROTO_VIEW_NAME_MAX);
-	if (pubs == NULL)
-		return;
-	for (i = 0; i < npubs; i++) {
-		if (pubs[i].object_id != map->objects[index].object_id)
-			continue;
-		if (pubs[i].name_len == 0 || pubs[i].name_len > PROTO_VIEW_NAME_MAX)
-			return;
-		map->name_len[index] = pubs[i].name_len;
-		memcpy(map->name[index], pubs[i].name, pubs[i].name_len);
-		return;
+	if (pubs != NULL) {
+		for (i = 0; i < npubs; i++) {
+			if (pubs[i].object_id != map->objects[index].object_id)
+				continue;
+			if (pubs[i].name_len == 0 || pubs[i].name_len > PROTO_VIEW_NAME_MAX)
+				break;
+			len = pubs[i].name_len;
+			text = pubs[i].name;
+			break;
+		}
 	}
+	if (map->name_len[index] == len &&
+	    (len == 0 || memcmp(map->name[index], text, len) == 0))
+		return 0;
+	memset(map->name[index], 0, PROTO_VIEW_NAME_MAX);
+	map->name_len[index] = len;
+	if (len != 0)
+		memcpy(map->name[index], text, len);
+	return 1;
 }
 
 int belief_merge(struct belief_map *map, const struct proto_view6_window *win,
@@ -700,12 +732,12 @@ int belief_merge(struct belief_map *map, const struct proto_view6_window *win,
 			changed = 1;
 		}
 		map->objects[slot] = objs[i];
-		copy_pub_name(map, (uint32_t)slot, pubs, npubs);
+		if (copy_pub_name(map, (uint32_t)slot, pubs, npubs) != 0)
+			changed = 1;
 	}
 	if (generation != map->generation || sim_tick != map->sim_tick) {
 		map->generation = generation;
 		map->sim_tick = sim_tick;
-		changed = 1;
 	}
 	return changed;
 }

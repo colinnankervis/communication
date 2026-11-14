@@ -36,6 +36,10 @@ uint32_t belief_height(const struct belief_map *map);
 const struct proto_map6_cell *belief_cells(const struct belief_map *map);
 uint32_t belief_object_count(const struct belief_map *map);
 const struct proto_map_object *belief_objects(const struct belief_map *map);
+uint64_t belief_generation(const struct belief_map *map);
+uint64_t belief_sim_tick(const struct belief_map *map);
+/* Name bytes for that object. Not a C string. *len is 0 when absent. */
+const uint8_t *belief_object_name(const struct belief_map *map, uint32_t index, uint16_t *len);
 const char *belief_path(const struct belief_map *map);
 
 /* Remember cwd/players|agents/<name>/<basename>. flush 0 does not
@@ -59,8 +63,9 @@ int belief_flush(struct belief_map *map);
 /* Copy the viewport into this map by world coordinate. Cells outside
  * the world are skipped. An object inside the window is inserted or
  * updated. A remembered object inside the window that is absent from
- * objs is dropped. Returns 1 when the image changed, 0 when it did
- * not, -1 when the arguments are unusable.
+ * objs is dropped. generation and sim_tick are stored and do not by
+ * themselves return 1. A name change returns 1. Returns 1 when the
+ * image changed, 0 when it did not, -1 when the arguments are unusable.
  */
 int belief_merge(struct belief_map *map, const struct proto_view6_window *win,
 		 const struct proto_map6_cell *cells, uint32_t ncells,
