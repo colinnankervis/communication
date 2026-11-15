@@ -11,6 +11,11 @@ the comm → message ring with the sender's team_id.
 On an agent socket, a well-formed PROTO_VIEW_INSPECT is posted to
 the same ring with the sender's team_id.
 
+The ring slot is the existing chat address header and then the
+public record. There is no reject frame. A bad length is consumed
+and the socket stays up. A desire on an agent socket, or an inspect
+on a player socket, is not posted.
+
 ## Reverse
 
 When a slot is pulled from the message → comm ring:

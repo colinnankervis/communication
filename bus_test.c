@@ -260,6 +260,7 @@ int main(void)
 		       "login 3 receives the chat");
 		expect(bus_take_chat(0, got, sizeof got, &got_n) == 0, "speaker has no copy");
 		expect(bus_take_chat(3, got, sizeof got, &got_n) == 0, "other login has no copy");
+		bus_bind(4, 2, 9, 1, 0);
 		dest.dest_type = 0;
 		dest.dest_id = 0;
 		memcpy(back, &dest, sizeof dest);
@@ -276,6 +277,125 @@ int main(void)
 			nanosleep(&pause, NULL);
 		}
 		expect(rc == 1 && got_n == sizeof raw, "flag-clear session receives world");
+		expect(bus_take_chat(4, got, sizeof got, &got_n) == 0, "caste has no world chat");
+		dest.dest_type = 2;
+		dest.dest_id = 9;
+		memcpy(back, &dest, sizeof dest);
+		expect(proto_msg_post(inbound.mem, PROTO_MSG_TYPE_CHAT, 1, back,
+				      (uint32_t)sizeof dest + (uint32_t)sizeof raw) == 0,
+		       "team chat addressed to a caste");
+		rc = 0;
+		for (pulls = 0; pulls < 50; pulls++) {
+			struct timespec pause;
+
+			if (bus_take_chat(4, got, sizeof got, &got_n) != 0)
+				rc = 1;
+			pause.tv_sec = 0;
+			pause.tv_nsec = 1000000L;
+			nanosleep(&pause, NULL);
+		}
+		expect(rc == 0, "caste has no team chat");
+		dest.dest_type = 1;
+		dest.dest_id = 9;
+		memcpy(back, &dest, sizeof dest);
+		expect(proto_msg_post(inbound.mem, PROTO_MSG_TYPE_CHAT, 0, back,
+				      (uint32_t)sizeof dest + (uint32_t)sizeof raw) == 0,
+		       "whisper addressed as a player");
+		rc = 0;
+		for (pulls = 0; pulls < 50; pulls++) {
+			struct timespec pause;
+
+			if (bus_take_chat(4, got, sizeof got, &got_n) != 0)
+				rc = 1;
+			pause.tv_sec = 0;
+			pause.tv_nsec = 1000000L;
+			nanosleep(&pause, NULL);
+		}
+		expect(rc == 0, "caste has no whisper");
+	}
+	{
+		unsigned char rec[32];
+		unsigned char packed[sizeof(struct proto_msg_chat_dest) + 32];
+		unsigned char got[32];
+		struct proto_msg_chat_dest dest;
+		uint64_t actor = 1001;
+		uint64_t account = 15;
+		uint32_t rec_n;
+		uint32_t got_n = 0;
+		int pulls;
+		int saw;
+
+		memset(rec, 0, sizeof rec);
+		memcpy(rec + 8, &actor, 8);
+		rec[16] = 0;
+		rec[17] = 1;
+		rec[19] = 't';
+		rec_n = 24;
+		memset(&dest, 0, sizeof dest);
+		dest.dest_type = 2;
+		dest.dest_id = 9;
+		memcpy(packed, &dest, sizeof dest);
+		memcpy(packed + sizeof dest, rec, rec_n);
+		bus_bind(4, 2, 9, 0, 0);
+		bus_note_actor(4, actor);
+		expect(proto_msg_post(inbound.mem, PROTO_MSG_TYPE_DESIRE, 0, packed,
+				      (uint32_t)sizeof dest + rec_n) == 0,
+		       "desire post");
+		rc = 0;
+		for (pulls = 0; pulls < 50 && rc == 0; pulls++) {
+			struct timespec pause;
+
+			rc = bus_take_desire(4, got, sizeof got, &got_n);
+			pause.tv_sec = 0;
+			pause.tv_nsec = 1000000L;
+			nanosleep(&pause, NULL);
+		}
+		expect(rc == 1 && got_n == rec_n && memcmp(got, rec, rec_n) == 0,
+		       "flag-clear agent receives the desire");
+		expect(bus_take_desire(3, got, sizeof got, &got_n) == 0, "player has no desire");
+		bus_clear_actor(4, actor);
+		expect(proto_msg_post(inbound.mem, PROTO_MSG_TYPE_DESIRE, 0, packed,
+				      (uint32_t)sizeof dest + rec_n) == 0,
+		       "released desire post");
+		saw = 0;
+		for (pulls = 0; pulls < 50; pulls++) {
+			struct timespec pause;
+
+			if (bus_take_desire(4, got, sizeof got, &got_n) != 0)
+				saw = 1;
+			pause.tv_sec = 0;
+			pause.tv_nsec = 1000000L;
+			nanosleep(&pause, NULL);
+		}
+		expect(!saw, "released actor is not delivered");
+
+		memset(rec, 0, sizeof rec);
+		memcpy(rec, &actor, 8);
+		memcpy(rec + 8, &account, 8);
+		rec[19] = 1;
+		rec[21] = 'x';
+		rec_n = 22;
+		dest.dest_type = 1;
+		dest.dest_id = account;
+		memcpy(packed, &dest, sizeof dest);
+		memcpy(packed + sizeof dest, rec, rec_n);
+		bus_bind(5, 1, account, 0, 0);
+		expect(proto_msg_post(inbound.mem, PROTO_MSG_TYPE_INSPECT, 0, packed,
+				      (uint32_t)sizeof dest + rec_n) == 0,
+		       "inspect post");
+		rc = 0;
+		for (pulls = 0; pulls < 50 && rc == 0; pulls++) {
+			struct timespec pause;
+
+			rc = bus_take_inspect(5, got, sizeof got, &got_n);
+			pause.tv_sec = 0;
+			pause.tv_nsec = 1000000L;
+			nanosleep(&pause, NULL);
+		}
+		expect(rc == 1 && got_n == rec_n && memcmp(got, rec, rec_n) == 0,
+		       "flag-clear player receives the inspect");
+		expect(bus_take_inspect(3, got, sizeof got, &got_n) == 0, "other player has no inspect");
+		expect(bus_apply(5, clear, NULL, NULL) == 0, "flag-clear inspect is not a viewport");
 	}
 	return failed ? 1 : 0;
 }
