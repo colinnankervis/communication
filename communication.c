@@ -32,7 +32,10 @@
  * only when it was admitted. Results, affordances, and cargo for a
  * unit go only to that socket. PROTO_ACTION_SPAWNUNIT is queued only
  * when a socket is registered for the caste, with reserved1 set to
- * that socket's agent account. The counted name on
+ * that socket's agent account. PROTO_ACTION_CLAIM is posted on that
+ * registration when caste.id is not 0. target_id is caste.id.
+ * actor_id and reserved1 are that socket's agent account. A peer
+ * that sends it is refused. Login does not wait for the tick. The counted name on
  * HELLO is the display name. A player ENTER leaves the spawn
  * length 0. roster_n stays 0. On failure it writes a denial and
  * closes, and one stderr line names the peer and the check that
@@ -117,6 +120,7 @@
 
 #include "belief.h"
 #include "bus.h"
+#include "message/bus.h"
 
 _Static_assert(sizeof(struct proto_frame) == 16, "proto_frame");
 _Static_assert(sizeof(struct proto_login_key) == 32, "login key");
@@ -140,7 +144,8 @@ enum {
 	TAKE_HEARTBEAT = 3,
 	TAKE_CHAT = 4,
 	TAKE_GM = 5,
-	TAKE_MAP = 6
+	TAKE_MAP = 6,
+	TAKE_ENVELOPE = 7
 };
 
 enum {
@@ -2019,8 +2024,12 @@ static int store_registration(int slot, uint32_t caste_id, uint64_t account)
 		rc = 0;
 	}
 	pthread_mutex_unlock(&conn_mu);
+	if (rc == 0)
+		bus_clear_actors((uint32_t)slot);
 	return rc;
 }
+
+static int finish_registration(int slot, uint32_t caste_id, uint64_t account);
 
 /* After HELLO, before the first observation. Agents only.
  * caste_id 0 skips SQL. A failure does not delete the caste row.
@@ -2069,7 +2078,7 @@ static int read_registration(int fd, int slot, uint64_t account)
 		if (!checked.accept)
 			return -1;
 	}
-	return store_registration(slot, caste_id, account);
+	return finish_registration(slot, caste_id, account);
 }
 
 static int send_roster(int fd, uint32_t op, uint64_t actor_id, uint64_t object_id)
@@ -2118,7 +2127,14 @@ static int emit_roster(int fd, int slot, const struct proto_map_object *objects,
 			}
 			if (c->admitted[i].object_id != obj->object_id)
 				continue;
-			c->admitted[i].actor_id = obj->actor_id;
+			{
+				uint64_t prev = c->admitted[i].actor_id;
+
+				c->admitted[i].actor_id = obj->actor_id;
+				if (prev != obj->actor_id)
+					bus_clear_actor((uint32_t)slot, prev);
+				bus_note_actor((uint32_t)slot, obj->actor_id);
+			}
 			live[i] = 1;
 			have = 1;
 			break;
@@ -2131,6 +2147,7 @@ static int emit_roster(int fd, int slot, const struct proto_map_object *objects,
 			return -1;
 		c->admitted[free_i].object_id = obj->object_id;
 		c->admitted[free_i].actor_id = obj->actor_id;
+		bus_note_actor((uint32_t)slot, obj->actor_id);
 		c->admitted[free_i].have_origin = 0;
 		c->admitted[free_i].origin_x = 0;
 		c->admitted[free_i].origin_y = 0;
@@ -2148,6 +2165,7 @@ static int emit_roster(int fd, int slot, const struct proto_map_object *objects,
 		if (send_roster(fd, PROTO_ROSTER_DEATH, c->admitted[i].actor_id,
 				c->admitted[i].object_id) != 0)
 			return -1;
+		bus_clear_actor((uint32_t)slot, c->admitted[i].actor_id);
 		c->admitted[i].actor_id = 0;
 		c->admitted[i].object_id = 0;
 		c->admitted[i].have_origin = 0;
@@ -3470,17 +3488,19 @@ static int enqueue_locked(struct proto_control_session *session,
 	struct proto_action slot;
 	uint32_t used;
 	uint32_t seq;
-	uint32_t spawn_owner = 0;
+	uint32_t kept_owner = 0;
 	int annex = -1;
 
 	queue = &session->queue;
-	if (in->action_id == (uint16_t)PROTO_ACTION_SPAWNUNIT)
-		spawn_owner = in->reserved1;
+	if (in->action_id == (uint16_t)PROTO_ACTION_SPAWNUNIT ||
+	    in->action_id == (uint16_t)PROTO_ACTION_CLAIM)
+		kept_owner = in->reserved1;
 	slot = *in;
 	slot.actor_id = actor_id;
 	slot.reserved1 = 0;
-	if (slot.action_id == (uint16_t)PROTO_ACTION_SPAWNUNIT)
-		slot.reserved1 = spawn_owner;
+	if (slot.action_id == (uint16_t)PROTO_ACTION_SPAWNUNIT ||
+	    slot.action_id == (uint16_t)PROTO_ACTION_CLAIM)
+		slot.reserved1 = kept_owner;
 	used = queue->write_index - queue->read_index;
 	if (used >= PROTO_QUEUE_CAP) {
 		queue->dropped++;
@@ -3540,8 +3560,8 @@ static void signal_work(uint32_t n)
  * bad. The caller sends no success record. actor_id is the
  * authenticated account, except an admitted unit command and a
  * caste capability, which use that unit actor id. reserved1 stays
- * 0 except SPAWNUNIT, which carries the owner agent account, and
- * CAPABILITY, which carries the annex index. Session mutex and
+ * 0 except SPAWNUNIT and CLAIM, which carry the owner agent account,
+ * and CAPABILITY, which carries the annex index. Session mutex and
  * work_mu are not held together.
  */
 static int enqueue_command(uint32_t session_index, const struct proto_action *in,
@@ -3561,6 +3581,35 @@ static int enqueue_command(uint32_t session_index, const struct proto_action *in
 	if (queued != 0)
 		return queued;
 	signal_work(1);
+	return 0;
+}
+
+/* One claim for this caste. actor_id is the agent account, so the
+ * command does not take a unit's in-flight slot. Login does not wait.
+ */
+static int post_claim(uint32_t session, uint32_t caste_id, uint64_t account)
+{
+	struct proto_action cmd;
+	uint32_t seq = 0;
+
+	if (caste_id == 0 || account < PROTO_AGENT_ACTOR_BASE ||
+	    account >= PROTO_PLAYER_OBJECT_BASE || account > 0xffffffffull)
+		return -1;
+	memset(&cmd, 0, sizeof cmd);
+	cmd.action_id = (uint16_t)PROTO_ACTION_CLAIM;
+	cmd.target_id = caste_id;
+	cmd.reserved1 = (uint32_t)account;
+	if (enqueue_command(session, &cmd, account, NULL, NULL, 0, &seq) != 0)
+		return -1;
+	return 0;
+}
+
+static int finish_registration(int slot, uint32_t caste_id, uint64_t account)
+{
+	if (store_registration(slot, caste_id, account) != 0)
+		return -1;
+	if (caste_id != 0 && post_claim((uint32_t)slot, caste_id, account) != 0)
+		return -1;
 	return 0;
 }
 
@@ -3683,6 +3732,174 @@ static int flush_chat(int fd, uint32_t slot)
 		if (send_view(fd, (uint16_t)PROTO_VIEW_CHAT, buf, n) != 0)
 			return -1;
 	}
+}
+
+/* One ring payload minus the slot header and the address header. */
+#define COMM_ENVELOPE_MAX                                                                      \
+	((uint32_t)(PROTO_MSG_SLOT - sizeof(struct proto_msg_slot) -                               \
+		    sizeof(struct proto_msg_chat_dest)))
+
+static int discard_bytes(int fd, uint32_t n)
+{
+	unsigned char buf[4096];
+
+	while (n > 0) {
+		uint32_t chunk = n > (uint32_t)sizeof buf ? (uint32_t)sizeof buf : n;
+
+		if (read_full(fd, buf, chunk) != 0)
+			return -1;
+		n -= chunk;
+	}
+	return 0;
+}
+
+static int desire_still_live(uint32_t slot, const unsigned char *buf, uint32_t n)
+{
+	struct proto_desire_view view;
+
+	if (!proto_desire_open(buf, n, &view) || view.to_actor_id == 0)
+		return 0;
+	return admitted_actor((int)slot, view.to_actor_id);
+}
+
+static int inspect_still_live(uint32_t slot, const unsigned char *buf, uint32_t n)
+{
+	struct proto_inspect_view view;
+	int live = 0;
+
+	if (!proto_inspect_open(buf, n, &view) || view.to_account == 0)
+		return 0;
+	pthread_mutex_lock(&conn_mu);
+	if (slot < PROTO_CONTROL_REGION_SESSION_CAP && conns[slot].on &&
+	    conns[slot].login_type == 1u && conns[slot].login_id == view.to_account)
+		live = 1;
+	pthread_mutex_unlock(&conn_mu);
+	return live;
+}
+
+/* A body or account that left after the pull is dropped here.
+ * That drop is local and writes no log row.
+ */
+static int flush_envelopes(int fd, uint32_t slot)
+{
+	unsigned char *buf = malloc(COMM_ENVELOPE_MAX);
+
+	if (buf == NULL)
+		return 0;
+	for (;;) {
+		uint32_t n = 0;
+		int rc = bus_take_desire(slot, buf, COMM_ENVELOPE_MAX, &n);
+
+		if (rc == 0)
+			break;
+		if (rc < 0)
+			continue;
+		if (!desire_still_live(slot, buf, n))
+			continue;
+		if (send_view(fd, (uint16_t)PROTO_VIEW_DESIRE, buf, n) != 0) {
+			free(buf);
+			return -1;
+		}
+	}
+	for (;;) {
+		uint32_t n = 0;
+		int rc = bus_take_inspect(slot, buf, COMM_ENVELOPE_MAX, &n);
+
+		if (rc == 0)
+			break;
+		if (rc < 0)
+			continue;
+		if (!inspect_still_live(slot, buf, n))
+			continue;
+		if (send_view(fd, (uint16_t)PROTO_VIEW_INSPECT, buf, n) != 0) {
+			free(buf);
+			return -1;
+		}
+	}
+	free(buf);
+	return 0;
+}
+
+/* Dest 0/0 is still posted. Message logs that as unreachable.
+ * The public record is not rewritten.
+ */
+static void post_envelope(uint32_t session, uint16_t type, const void *raw, uint32_t nbytes)
+{
+	struct proto_msg_chat_dest dest;
+	unsigned char *buf;
+	uint32_t length;
+	uint32_t login_type = 0;
+	uint64_t login_id = 0;
+	uint32_t msg_type;
+
+	memset(&dest, 0, sizeof dest);
+	if (type == (uint16_t)PROTO_VIEW_DESIRE) {
+		struct proto_desire_view view;
+
+		msg_type = PROTO_MSG_TYPE_DESIRE;
+		if (proto_desire_open(raw, nbytes, &view) && view.to_actor_id != 0 &&
+		    bus_actor_dest(view.to_actor_id, &login_type, &login_id)) {
+			dest.dest_type = login_type;
+			dest.dest_id = login_id;
+		}
+	} else {
+		struct proto_inspect_view view;
+
+		msg_type = PROTO_MSG_TYPE_INSPECT;
+		if (proto_inspect_open(raw, nbytes, &view) && view.to_account != 0 &&
+		    bus_account_dest(view.to_account, &login_type, &login_id)) {
+			dest.dest_type = login_type;
+			dest.dest_id = login_id;
+		}
+	}
+	length = (uint32_t)sizeof dest + nbytes;
+	buf = malloc(length == 0 ? 1u : length);
+	if (buf == NULL)
+		return;
+	memcpy(buf, &dest, sizeof dest);
+	if (nbytes != 0)
+		memcpy(buf + sizeof dest, raw, nbytes);
+	bus_post_record(session, msg_type, buf, length);
+	free(buf);
+}
+
+/* A bad desire or inspect is consumed and the socket stays up.
+ * A short read is a dead socket. An oversized frame is discarded
+ * and not posted. The wrong direction is not posted.
+ */
+static int take_envelope(int fd, uint32_t session, uint16_t type, uint32_t nbytes)
+{
+	unsigned char *raw;
+	int player = 0;
+	int post = 0;
+
+	if (nbytes > COMM_ENVELOPE_MAX) {
+		if (discard_bytes(fd, nbytes) != 0)
+			return -1;
+		return TAKE_ENVELOPE;
+	}
+	raw = malloc(nbytes == 0 ? 1u : nbytes);
+	if (raw == NULL) {
+		if (nbytes != 0 && discard_bytes(fd, nbytes) != 0)
+			return -1;
+		return TAKE_ENVELOPE;
+	}
+	if (nbytes != 0 && read_full(fd, raw, nbytes) != 0) {
+		free(raw);
+		return -1;
+	}
+	pthread_mutex_lock(&conn_mu);
+	if (session < PROTO_CONTROL_REGION_SESSION_CAP && conns[session].on)
+		player = !conns[session].agent;
+	pthread_mutex_unlock(&conn_mu);
+	if (type == (uint16_t)PROTO_VIEW_DESIRE && player && proto_desire_ok(raw, nbytes))
+		post = 1;
+	if (type == (uint16_t)PROTO_VIEW_INSPECT && !player && proto_inspect_ok(raw, nbytes))
+		post = 1;
+	if (post)
+		post_envelope(session, type, raw, nbytes);
+	free(raw);
+	return TAKE_ENVELOPE;
 }
 
 /* TAKE_CLOSED: the client closed. TAKE_QUEUED: one slot was taken,
@@ -4004,6 +4221,8 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 			__atomic_store_n(&control_region->reserved1, 1u, __ATOMIC_RELEASE);
 		return TAKE_HEARTBEAT;
 	}
+	if (frame.type == (uint16_t)PROTO_VIEW_DESIRE || frame.type == (uint16_t)PROTO_VIEW_INSPECT)
+		return take_envelope(fd, session, frame.type, frame.nbytes);
 	if (frame.type == (uint16_t)PROTO_VIEW_CHAT) {
 		unsigned char raw[sizeof(struct proto_chat) + PROTO_CHAT_MAX];
 
@@ -4180,6 +4399,12 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 	memset(cmd.action.resume_token + cmd.action.token_len, 0,
 	       (size_t)PROTO_RESUME_TOKEN_MAX - cmd.action.token_len);
 	cmd.action.reserved1 = 0;
+	if (cmd.action.action_id == (uint16_t)PROTO_ACTION_CLAIM) {
+		if (send_reject(fd, PROTO_VIEW_REJECT_NOT_ALLOWED, cmd.action.action_id,
+				&cmd.action) != 0)
+			return -1;
+		return TAKE_REFUSED;
+	}
 	if (cmd.action.action_id == (uint16_t)PROTO_ACTION_SPAWNUNIT) {
 		uint64_t owner = 0;
 		uint64_t caste = cmd.action.target_id;
@@ -4907,7 +5132,8 @@ static void handle_client(int fd)
 				if (changed > 0)
 					(void)belief_flush(belief);
 			}
-			if (flush_chat(fd, (uint32_t)slot) != 0) {
+			if (flush_chat(fd, (uint32_t)slot) != 0 ||
+			    flush_envelopes(fd, (uint32_t)slot) != 0) {
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
 			}
@@ -4946,7 +5172,8 @@ static void handle_client(int fd)
 					submit_job(JOB_TOUCH, NULL, result.account_id, 0, NULL);
 				continue;
 			}
-			if (taken == TAKE_CHAT || taken == TAKE_GM || taken == TAKE_MAP) {
+			if (taken == TAKE_CHAT || taken == TAKE_GM || taken == TAKE_MAP ||
+			    taken == TAKE_ENVELOPE) {
 				note_activity(slot, 0);
 				continue;
 			}
@@ -5239,6 +5466,7 @@ static int read_ruleset_name(const char *path, char *chosen, size_t chosen_cap)
 	return 0;
 }
 
+#ifndef COMMUNICATION_TEST
 int main(int argc, char **argv)
 {
 	sigset_t block;
@@ -5411,3 +5639,182 @@ int main(int argc, char **argv)
 		}
 	}
 }
+#else
+static int claim_fails;
+
+static void claim_expect(int cond, const char *what)
+{
+	if (cond)
+		return;
+	fprintf(stderr, "fail: %s\n", what);
+	claim_fails++;
+}
+
+static int write_all(int fd, const void *buf, size_t n)
+{
+	const unsigned char *p = buf;
+
+	while (n > 0) {
+		ssize_t wrote = write(fd, p, n);
+
+		if (wrote < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		p += (size_t)wrote;
+		n -= (size_t)wrote;
+	}
+	return 0;
+}
+
+static int read_all(int fd, void *buf, size_t n)
+{
+	unsigned char *p = buf;
+
+	while (n > 0) {
+		ssize_t got = read(fd, p, n);
+
+		if (got == 0)
+			return -1;
+		if (got < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		p += (size_t)got;
+		n -= (size_t)got;
+	}
+	return 0;
+}
+
+static uint32_t claim_qlen(void)
+{
+	struct proto_action_queue *queue = &control_region->session[0].queue;
+
+	return queue->write_index - queue->read_index;
+}
+
+static struct proto_action *claim_qslot(uint32_t index)
+{
+	struct proto_action_queue *queue = &control_region->session[0].queue;
+
+	return &queue->slot[(queue->read_index + index) % PROTO_QUEUE_CAP];
+}
+
+static int test_legal(const struct proto_map_chunk *image, uint64_t observer, uint16_t *ids,
+		      uint32_t *count)
+{
+	(void)image;
+	(void)observer;
+	if (ids == NULL || count == NULL || *count < 2)
+		return -1;
+	ids[0] = (uint16_t)PROTO_ACTION_W;
+	ids[1] = (uint16_t)PROTO_ACTION_CLAIM;
+	*count = 2;
+	return 0;
+}
+
+static int peer_send(int fd, uint16_t action, uint64_t actor, uint64_t target, uint32_t reserved1)
+{
+	struct proto_frame frame;
+	struct proto_view_command cmd;
+
+	memset(&frame, 0, sizeof frame);
+	memset(&cmd, 0, sizeof cmd);
+	frame.magic = PROTO_VIEW_MAGIC;
+	frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+	frame.type = (uint16_t)PROTO_VIEW_COMMAND;
+	frame.nbytes = (uint32_t)sizeof cmd;
+	cmd.action.action_id = action;
+	cmd.action.actor_id = actor;
+	cmd.action.target_id = target;
+	cmd.action.reserved1 = reserved1;
+	cmd.action.token_len = 1;
+	cmd.action.resume_token[0] = 't';
+	if (write_all(fd, &frame, sizeof frame) != 0 || write_all(fd, &cmd, sizeof cmd) != 0)
+		return -1;
+	return 0;
+}
+
+int main(void)
+{
+	struct proto_control_region *region;
+	static unsigned char image_bytes[64];
+	static const struct sim_ruleset test_ruleset = {
+		.version = SIM_RULESET_VERSION,
+		.name = "test",
+		.legal_actions = test_legal,
+	};
+	uint64_t account = PROTO_AGENT_ACTOR_BASE + 1ull;
+	uint64_t unit = PROTO_UNIT_ACTOR_BASE + 9ull;
+	struct proto_action *slot;
+	struct proto_frame frame;
+	struct proto_view_rejection rej;
+	int sv[2];
+	int live = 0;
+	uint32_t seq = 0;
+	int rc;
+
+	region = calloc(1, sizeof *region);
+	claim_expect(region != NULL, "region");
+	if (region == NULL)
+		return 1;
+	claim_expect(proto_control_region_init(region, 0) == 0, "region init");
+	control_region = region;
+	game_map = (const struct proto_map_chunk *)image_bytes;
+	game_map_n = sizeof image_bytes;
+	game_file_n = sizeof image_bytes;
+	ruleset = &test_ruleset;
+
+	conns[0].on = 1;
+	conns[0].agent = 1;
+	claim_expect(finish_registration(0, 0, account) == 0, "memory load");
+	claim_expect(claim_qlen() == 0, "memory load queues nothing");
+	claim_expect(finish_registration(0, 7, account) == 0, "caste registration");
+	claim_expect(claim_qlen() == 1, "registration queues one slot");
+	slot = claim_qslot(0);
+	claim_expect(slot->action_id == (uint16_t)PROTO_ACTION_CLAIM, "claim action");
+	claim_expect(slot->target_id == 7, "claim caste");
+	claim_expect(slot->actor_id == account, "claim actor");
+	claim_expect(slot->reserved1 == (uint32_t)account, "claim owner");
+	claim_expect(slot->x == 0 && slot->y == 0 && slot->token_len == 0, "claim empty fields");
+	conns[1].on = 1;
+	claim_expect(finish_registration(1, 7, account) != 0, "caste already held");
+	claim_expect(claim_qlen() == 1, "second registration queues nothing");
+
+	conns[0].admitted[0].actor_id = unit;
+	claim_expect(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
+	claim_expect(peer_send(sv[1], (uint16_t)PROTO_ACTION_W, unit, 0, 0) == 0, "send step");
+	rc = take_command(sv[0], 0, account, &seq, NULL, &live);
+	claim_expect(rc == TAKE_QUEUED, "step queued");
+	claim_expect(claim_qlen() == 2, "step takes a slot");
+	claim_expect(claim_qslot(1)->action_id == (uint16_t)PROTO_ACTION_W, "step action");
+	claim_expect(peer_send(sv[1], (uint16_t)PROTO_ACTION_CLAIM, unit, 99, 99) == 0,
+		     "send claim");
+	rc = take_command(sv[0], 0, account, &seq, NULL, &live);
+	claim_expect(rc == TAKE_REFUSED, "peer claim refused");
+	claim_expect(claim_qlen() == 2, "peer claim queues nothing");
+	slot = claim_qslot(0);
+	claim_expect(slot->action_id == (uint16_t)PROTO_ACTION_CLAIM &&
+			     slot->reserved1 == (uint32_t)account && slot->target_id == 7,
+		     "registration slot holds");
+	claim_expect(read_all(sv[1], &frame, sizeof frame) == 0, "reject frame");
+	claim_expect(frame.type == (uint16_t)PROTO_VIEW_REJECT &&
+			     frame.nbytes == (uint32_t)sizeof rej,
+		     "reject type");
+	claim_expect(read_all(sv[1], &rej, sizeof rej) == 0, "reject body");
+	claim_expect(rej.reason == (uint16_t)PROTO_VIEW_REJECT_NOT_ALLOWED &&
+			     rej.action_id == (uint32_t)PROTO_ACTION_CLAIM,
+		     "reject not allowed");
+	close(sv[0]);
+	close(sv[1]);
+	free(region);
+	if (claim_fails != 0) {
+		fprintf(stderr, "%d failed\n", claim_fails);
+		return 1;
+	}
+	printf("claim_test ok\n");
+	return 0;
+}
+#endif

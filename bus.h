@@ -59,4 +59,32 @@ int bus_post_chat(uint32_t slot, const void *payload, uint32_t length);
  */
 int bus_take_chat(uint32_t slot, void *out, uint32_t cap, uint32_t *length);
 
+/* The session thread records bodies it has admitted. The bus thread
+ * reads this list and does not take the connection lock. actor_id 0
+ * is ignored. A full list drops the new id.
+ */
+void bus_note_actor(uint32_t slot, uint64_t actor_id);
+void bus_clear_actor(uint32_t slot, uint64_t actor_id);
+void bus_clear_actors(uint32_t slot);
+
+/* 1 when a bound session owns the id. belief_map is not consulted.
+ * Desire matches an admitted actor. Inspect matches login type 1.
+ */
+int bus_actor_dest(uint64_t actor_id, uint32_t *login_type, uint64_t *login_id);
+int bus_account_dest(uint64_t account, uint32_t *login_type, uint64_t *login_id);
+
+/* Post a desire or inspect slot. payload is the address header and
+ * then the public record. type is PROTO_MSG_TYPE_DESIRE or
+ * PROTO_MSG_TYPE_INSPECT. team_id is this session's team and may be 0.
+ * A full ring drops the copy. Returns 0.
+ */
+int bus_post_record(uint32_t slot, uint32_t type, const void *payload, uint32_t length);
+
+/* 1 copied one public record, without the address header.
+ * 0 the inbox is empty. -1 the record did not fit and was discarded.
+ * A body or account that was not live at pull time is not queued.
+ */
+int bus_take_desire(uint32_t slot, void *out, uint32_t cap, uint32_t *length);
+int bus_take_inspect(uint32_t slot, void *out, uint32_t cap, uint32_t *length);
+
 #endif
