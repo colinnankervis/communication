@@ -305,3 +305,14 @@ disconnect. The connection thread does not hold a database handle.
 
 This file is the public child. The key rules are in the protocol
 repository.
+
+
+Admin log
+---------
+
+The same logging thread samples the per-session action queues it
+writes and the message-bus rings it posts to. It reads
+`max_occupancy`, computes the highest threshold crossed, updates
+`last_threshold` when the value is higher, and inserts an
+`admin_log` row. The producer path only updates `max_occupancy`.
+See `protocol/docs/architecture/control-region.md`.
