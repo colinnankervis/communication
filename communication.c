@@ -1768,6 +1768,136 @@ static void scan_teams(MYSQL **db)
 	mysql_stmt_close(st);
 }
 
+static uint32_t admin_threshold(uint32_t max_occ, uint32_t cap)
+{
+	uint32_t pct;
+
+	if (cap == 0)
+		return 0;
+	pct = max_occ * 100u / cap;
+	if (pct >= 100u)
+		return 100u;
+	if (pct >= 90u)
+		return 90u;
+	if (pct >= 75u)
+		return 75u;
+	if (pct >= 50u)
+		return 50u;
+	if (pct >= 25u)
+		return 25u;
+	return 0;
+}
+
+static MYSQL_STMT *admin_stmt;
+static MYSQL *admin_db;
+static int admin_told;
+
+static void admin_fail(void)
+{
+	if (!admin_told) {
+		note("admin_log was not written\n");
+		admin_told = 1;
+	}
+}
+
+static int admin_insert(MYSQL *db, const char *process, const char *region,
+			uint32_t current, uint32_t max_occ, uint32_t thr)
+{
+	char sql[256];
+	MYSQL_BIND b[5];
+	unsigned long plen;
+	unsigned long rlen;
+	uint32_t cur;
+	uint32_t mx;
+	unsigned char pct;
+	int n;
+
+	if (admin_db != db) {
+		if (admin_stmt != NULL)
+			mysql_stmt_close(admin_stmt);
+		admin_stmt = NULL;
+		admin_db = db;
+	}
+	if (admin_stmt == NULL) {
+		n = snprintf(sql, sizeof sql,
+			     "INSERT INTO `%s`.admin_log "
+			     "(process_name, region_name, current_occ, max_occ, threshold_pct) "
+			     "VALUES (?,?,?,?,?)",
+			     game_database);
+		if (n < 0 || (size_t)n >= sizeof sql)
+			return -1;
+		admin_stmt = mysql_stmt_init(db);
+		if (admin_stmt == NULL)
+			return -1;
+		if (mysql_stmt_prepare(admin_stmt, sql, (unsigned long)strlen(sql)) != 0) {
+			mysql_stmt_close(admin_stmt);
+			admin_stmt = NULL;
+			admin_db = NULL;
+			return -1;
+		}
+	}
+	plen = (unsigned long)strlen(process);
+	rlen = (unsigned long)strlen(region);
+	cur = current;
+	mx = max_occ;
+	pct = (unsigned char)thr;
+	memset(b, 0, sizeof b);
+	b[0].buffer_type = MYSQL_TYPE_STRING;
+	b[0].buffer = (void *)process;
+	b[0].buffer_length = plen;
+	b[0].length = &plen;
+	b[1].buffer_type = MYSQL_TYPE_STRING;
+	b[1].buffer = (void *)region;
+	b[1].buffer_length = rlen;
+	b[1].length = &rlen;
+	b[2].buffer_type = MYSQL_TYPE_LONG;
+	b[2].buffer = &cur;
+	b[2].is_unsigned = 1;
+	b[3].buffer_type = MYSQL_TYPE_LONG;
+	b[3].buffer = &mx;
+	b[3].is_unsigned = 1;
+	b[4].buffer_type = MYSQL_TYPE_TINY;
+	b[4].buffer = &pct;
+	b[4].is_unsigned = 1;
+	if (mysql_stmt_bind_param(admin_stmt, b) != 0 ||
+	    mysql_stmt_execute(admin_stmt) != 0) {
+		mysql_stmt_close(admin_stmt);
+		admin_stmt = NULL;
+		admin_db = NULL;
+		return -1;
+	}
+	return 0;
+}
+
+static void admin_sample_bus(MYSQL **db)
+{
+	uint32_t current = 0;
+	uint32_t max_occ = 0;
+	uint32_t last = 0;
+	uint32_t cap = 0;
+	uint32_t thr;
+
+	bus_admin_read(&current, &max_occ, &last, &cap);
+	thr = admin_threshold(max_occ, cap);
+	if (thr == 0 || thr <= last)
+		return;
+	if (*db != NULL && mysql_ping(*db) != 0) {
+		if (admin_stmt != NULL)
+			mysql_stmt_close(admin_stmt);
+		admin_stmt = NULL;
+		admin_db = NULL;
+	}
+	if (db_live(db) != 0) {
+		admin_fail();
+		return;
+	}
+	if (admin_insert(*db, "communication", "comm-to-message", current, max_occ, thr) != 0) {
+		admin_fail();
+		return;
+	}
+	bus_admin_set_threshold(thr);
+}
+
 static void *logging_thread(void *unused)
 {
 	MYSQL *db = NULL;
@@ -1804,6 +1934,10 @@ static void *logging_thread(void *unused)
 				pthread_mutex_unlock(&job_mu);
 				if (stopping) {
 					clear_active(&db);
+					if (admin_stmt != NULL)
+						mysql_stmt_close(admin_stmt);
+					admin_stmt = NULL;
+					admin_db = NULL;
 					if (db != NULL)
 						mysql_close(db);
 					mysql_thread_end();
@@ -1811,6 +1945,7 @@ static void *logging_thread(void *unused)
 					return NULL;
 				}
 				scan_teams(&db);
+				admin_sample_bus(&db);
 				pthread_mutex_lock(&job_mu);
 			}
 		}
@@ -3474,6 +3609,16 @@ static int annex_pick(const struct proto_action_queue *queue)
 	return -1;
 }
 
+static void queue_note_occ(struct proto_action_queue *queue, uint32_t occ)
+{
+	uint32_t prev = atomic_load_explicit((_Atomic uint32_t *)&queue->max_occupancy,
+					     memory_order_relaxed);
+
+	if (occ > prev)
+		atomic_store_explicit((_Atomic uint32_t *)&queue->max_occupancy, occ,
+				      memory_order_relaxed);
+}
+
 /* Caller holds session->mu. Does not signal work_pending.
  * 0 queued. 1 the ring is full and dropped was incremented.
  * 2 that actor already has a command in the ring. -1 the capability
@@ -3503,6 +3648,7 @@ static int enqueue_locked(struct proto_control_session *session,
 		slot.reserved1 = kept_owner;
 	used = queue->write_index - queue->read_index;
 	if (used >= PROTO_QUEUE_CAP) {
+		queue_note_occ(queue, PROTO_QUEUE_CAP);
 		queue->dropped++;
 		return 1;
 	}
@@ -3536,6 +3682,7 @@ static int enqueue_locked(struct proto_control_session *session,
 		memcpy(dst->bytes, cap, cap_n);
 	}
 	queue->slot[queue->write_index % PROTO_QUEUE_CAP] = slot;
+	queue_note_occ(queue, used + 1u);
 	queue->write_index = seq;
 	queue->session_id = actor_id;
 	pthread_cond_signal(&session->data);

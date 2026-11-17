@@ -87,4 +87,11 @@ int bus_post_record(uint32_t slot, uint32_t type, const void *payload, uint32_t 
 int bus_take_desire(uint32_t slot, void *out, uint32_t cap, uint32_t *length);
 int bus_take_inspect(uint32_t slot, void *out, uint32_t cap, uint32_t *length);
 
+/* Logger sample of the ring this process posts (comm → message).
+ * capacity 0 means the ring is not mapped. Does not take bus_mu.
+ */
+void bus_admin_read(uint32_t *current, uint32_t *max_occ, uint32_t *last,
+		    uint32_t *capacity);
+void bus_admin_set_threshold(uint32_t threshold);
+
 #endif

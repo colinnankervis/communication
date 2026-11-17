@@ -310,9 +310,9 @@ repository.
 Admin log
 ---------
 
-The same logging thread samples the per-session action queues it
-writes and the message-bus rings it posts to. It reads
-`max_occupancy`, computes the highest threshold crossed, updates
-`last_threshold` when the value is higher, and inserts an
-`admin_log` row. The producer path only updates `max_occupancy`.
-See `protocol/docs/architecture/control-region.md`.
+The same logging thread samples the ring it posts,
+`comm-to-message`. It reads `max_occupancy`, computes the highest
+threshold crossed, updates `last_threshold` when the value is
+higher, and inserts an `admin_log` row. The simulation logger
+samples the action queues. The producer path only updates
+`max_occupancy`. See `protocol/docs/architecture/control-region.md`.
