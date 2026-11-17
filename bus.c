@@ -350,6 +350,51 @@ static int map_ring(int fd, void **out)
 	return 0;
 }
 
+void bus_admin_read(uint32_t *current, uint32_t *max_occ, uint32_t *last,
+		    uint32_t *capacity)
+{
+	struct proto_msg_ring *head = write_ring;
+	uint32_t post;
+	uint32_t pull;
+	uint32_t occ;
+
+	if (current != NULL)
+		*current = 0;
+	if (max_occ != NULL)
+		*max_occ = 0;
+	if (last != NULL)
+		*last = 0;
+	if (capacity != NULL)
+		*capacity = 0;
+	if (head == NULL)
+		return;
+	post = atomic_load_explicit((_Atomic uint32_t *)&head->post, memory_order_acquire);
+	pull = atomic_load_explicit((_Atomic uint32_t *)&head->pull, memory_order_acquire);
+	occ = post - pull;
+	if (occ > PROTO_MSG_SLOTS)
+		occ = PROTO_MSG_SLOTS;
+	if (current != NULL)
+		*current = occ;
+	if (max_occ != NULL)
+		*max_occ = atomic_load_explicit((_Atomic uint32_t *)&head->max_occupancy,
+						memory_order_acquire);
+	if (last != NULL)
+		*last = atomic_load_explicit((_Atomic uint32_t *)&head->last_threshold,
+					     memory_order_acquire);
+	if (capacity != NULL)
+		*capacity = PROTO_MSG_SLOTS;
+}
+
+void bus_admin_set_threshold(uint32_t threshold)
+{
+	struct proto_msg_ring *head = write_ring;
+
+	if (head == NULL)
+		return;
+	atomic_store_explicit((_Atomic uint32_t *)&head->last_threshold, threshold,
+			      memory_order_release);
+}
+
 int bus_open(int read_fd, int write_fd)
 {
 	if (bus_on)
