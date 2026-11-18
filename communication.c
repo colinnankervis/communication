@@ -1777,6 +1777,8 @@ static uint32_t admin_threshold(uint32_t max_occ, uint32_t cap)
 	pct = max_occ * 100u / cap;
 	if (pct >= 100u)
 		return 100u;
+	if (pct >= 95u)
+		return 95u;
 	if (pct >= 90u)
 		return 90u;
 	if (pct >= 75u)
@@ -1785,6 +1787,10 @@ static uint32_t admin_threshold(uint32_t max_occ, uint32_t cap)
 		return 50u;
 	if (pct >= 25u)
 		return 25u;
+	if (pct >= 10u)
+		return 10u;
+	if (pct >= 5u)
+		return 5u;
 	return 0;
 }
 
