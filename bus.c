@@ -40,6 +40,9 @@ struct bus_slot {
 	unsigned char *inspect[BUS_INBOX];
 	uint32_t inspect_len[BUS_INBOX];
 	uint32_t inspect_n;
+	unsigned char *request[BUS_INBOX];
+	uint32_t request_len[BUS_INBOX];
+	uint32_t request_n;
 };
 
 struct bus_out {
@@ -80,6 +83,8 @@ static void slot_clear(struct bus_slot *slot)
 		free(slot->desire[i]);
 	for (i = 0; i < slot->inspect_n; i++)
 		free(slot->inspect[i]);
+	for (i = 0; i < slot->request_n; i++)
+		free(slot->request[i]);
 	memset(slot, 0, sizeof *slot);
 }
 
@@ -262,6 +267,49 @@ static void deliver_record(const unsigned char *payload, uint32_t length, int in
 	pthread_mutex_unlock(&bus_mu);
 }
 
+/* The queued bytes are the public request. belief_map is not a gate.
+ * A body that is not on a live slot is not queued.
+ */
+static void deliver_request(const unsigned char *payload, uint32_t length)
+{
+	const unsigned char *body;
+	uint32_t body_n;
+	uint64_t from_account;
+	uint64_t actor_id;
+	uint32_t i;
+
+	if (length < sizeof(struct proto_msg_chat_dest))
+		return;
+	body = payload + sizeof(struct proto_msg_chat_dest);
+	body_n = length - (uint32_t)sizeof(struct proto_msg_chat_dest);
+	if (!proto_inspect_request_ok(body, body_n) ||
+	    !proto_inspect_request_ids(body, body_n, &from_account, &actor_id))
+		return;
+	(void)from_account;
+	if (actor_id == 0)
+		return;
+	pthread_mutex_lock(&bus_mu);
+	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+		struct bus_slot *slot = &slots[i];
+		uint32_t a;
+		int match = 0;
+
+		if (!slot->on)
+			continue;
+		for (a = 0; a < slot->actor_n; a++) {
+			if (slot->actors[a] == actor_id) {
+				match = 1;
+				break;
+			}
+		}
+		if (!match)
+			continue;
+		(void)enqueue_list(slot->request, slot->request_len, &slot->request_n, body,
+				   body_n);
+	}
+	pthread_mutex_unlock(&bus_mu);
+}
+
 static void *bus_main(void *unused)
 {
 	(void)unused;
@@ -319,6 +367,10 @@ static void *bus_main(void *unused)
 			}
 			if (type == PROTO_MSG_TYPE_INSPECT) {
 				deliver_record(payload, length, 1);
+				continue;
+			}
+			if (type == PROTO_MSG_TYPE_INSPECT_REQUEST) {
+				deliver_request(payload, length);
 				continue;
 			}
 			if (type != PROTO_MSG_TYPE_VIEWPORT || team == 0)
@@ -825,7 +877,8 @@ int bus_post_record(uint32_t slot, uint32_t type, const void *payload, uint32_t 
 	if (!bus_on || payload == NULL || length == 0 ||
 	    slot >= PROTO_CONTROL_REGION_SESSION_CAP)
 		return 0;
-	if (type != PROTO_MSG_TYPE_DESIRE && type != PROTO_MSG_TYPE_INSPECT)
+	if (type != PROTO_MSG_TYPE_DESIRE && type != PROTO_MSG_TYPE_INSPECT &&
+	    type != PROTO_MSG_TYPE_INSPECT_REQUEST)
 		return 0;
 	if (length > PROTO_MSG_SLOT - sizeof(struct proto_msg_slot))
 		return 0;
@@ -878,10 +931,14 @@ static int take_list(uint32_t slot, int inspect, void *out, uint32_t cap, uint32
 		pthread_mutex_unlock(&bus_mu);
 		return 0;
 	}
-	if (inspect) {
+	if (inspect == 1) {
 		q = slots[slot].inspect;
 		lens = slots[slot].inspect_len;
 		count = &slots[slot].inspect_n;
+	} else if (inspect == 2) {
+		q = slots[slot].request;
+		lens = slots[slot].request_len;
+		count = &slots[slot].request_n;
 	} else {
 		q = slots[slot].desire;
 		lens = slots[slot].desire_len;
@@ -920,4 +977,9 @@ int bus_take_desire(uint32_t slot, void *out, uint32_t cap, uint32_t *length)
 int bus_take_inspect(uint32_t slot, void *out, uint32_t cap, uint32_t *length)
 {
 	return take_list(slot, 1, out, cap, length);
+}
+
+int bus_take_inspect_request(uint32_t slot, void *out, uint32_t cap, uint32_t *length)
+{
+	return take_list(slot, 2, out, cap, length);
 }

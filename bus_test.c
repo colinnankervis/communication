@@ -396,6 +396,50 @@ int main(void)
 		       "flag-clear player receives the inspect");
 		expect(bus_take_inspect(3, got, sizeof got, &got_n) == 0, "other player has no inspect");
 		expect(bus_apply(5, clear, NULL, NULL) == 0, "flag-clear inspect is not a viewport");
+
+		memset(rec, 0, sizeof rec);
+		memcpy(rec, &account, 8);
+		memcpy(rec + 8, &actor, 8);
+		rec[16] = 0;
+		rec[17] = 6;
+		memcpy(rec + 19, "token1", 6);
+		rec_n = 25;
+		dest.dest_type = 2;
+		dest.dest_id = 9;
+		memcpy(packed, &dest, sizeof dest);
+		memcpy(packed + sizeof dest, rec, rec_n);
+		bus_note_actor(4, actor);
+		expect(proto_msg_post(inbound.mem, PROTO_MSG_TYPE_INSPECT_REQUEST, 1, packed,
+				      (uint32_t)sizeof dest + rec_n) == 0,
+		       "request post");
+		rc = 0;
+		for (pulls = 0; pulls < 50 && rc == 0; pulls++) {
+			struct timespec pause;
+
+			rc = bus_take_inspect_request(4, got, sizeof got, &got_n);
+			pause.tv_sec = 0;
+			pause.tv_nsec = 1000000L;
+			nanosleep(&pause, NULL);
+		}
+		expect(rc == 1 && got_n == rec_n && memcmp(got, rec, rec_n) == 0,
+		       "flag-clear agent receives the request");
+		expect(bus_take_inspect_request(5, got, sizeof got, &got_n) == 0,
+		       "player has no request");
+		bus_clear_actor(4, actor);
+		expect(proto_msg_post(inbound.mem, PROTO_MSG_TYPE_INSPECT_REQUEST, 1, packed,
+				      (uint32_t)sizeof dest + rec_n) == 0,
+		       "released request post");
+		saw = 0;
+		for (pulls = 0; pulls < 50; pulls++) {
+			struct timespec pause;
+
+			if (bus_take_inspect_request(4, got, sizeof got, &got_n) != 0)
+				saw = 1;
+			pause.tv_sec = 0;
+			pause.tv_nsec = 1000000L;
+			nanosleep(&pause, NULL);
+		}
+		expect(!saw, "released actor is not given the request");
 	}
 	return failed ? 1 : 0;
 }
