@@ -3930,6 +3930,18 @@ static int inspect_still_live(uint32_t slot, const unsigned char *buf, uint32_t 
 	return live;
 }
 
+static int request_still_live(uint32_t slot, const unsigned char *buf, uint32_t n)
+{
+	uint64_t from_account;
+	uint64_t actor_id;
+
+	if (!proto_inspect_request_ok(buf, n) ||
+	    !proto_inspect_request_ids(buf, n, &from_account, &actor_id) || actor_id == 0)
+		return 0;
+	(void)from_account;
+	return admitted_actor((int)slot, actor_id);
+}
+
 /* A body or account that left after the pull is dropped here.
  * That drop is local and writes no log row.
  */
@@ -3969,6 +3981,21 @@ static int flush_envelopes(int fd, uint32_t slot)
 			return -1;
 		}
 	}
+	for (;;) {
+		uint32_t n = 0;
+		int rc = bus_take_inspect_request(slot, buf, COMM_ENVELOPE_MAX, &n);
+
+		if (rc == 0)
+			break;
+		if (rc < 0)
+			continue;
+		if (!request_still_live(slot, buf, n))
+			continue;
+		if (send_view(fd, (uint16_t)PROTO_VIEW_INSPECT_REQUEST, buf, n) != 0) {
+			free(buf);
+			return -1;
+		}
+	}
 	free(buf);
 	return 0;
 }
@@ -3995,7 +4022,18 @@ static void post_envelope(uint32_t session, uint16_t type, const void *raw, uint
 			dest.dest_type = login_type;
 			dest.dest_id = login_id;
 		}
-	} else {
+	} else if (type == (uint16_t)PROTO_VIEW_INSPECT_REQUEST) {
+		uint64_t from_account = 0;
+		uint64_t actor_id = 0;
+
+		msg_type = PROTO_MSG_TYPE_INSPECT_REQUEST;
+		if (proto_inspect_request_ids(raw, nbytes, &from_account, &actor_id) &&
+		    actor_id != 0 && bus_actor_dest(actor_id, &login_type, &login_id)) {
+			dest.dest_type = login_type;
+			dest.dest_id = login_id;
+		}
+		(void)from_account;
+	} else if (type == (uint16_t)PROTO_VIEW_INSPECT) {
 		struct proto_inspect_view view;
 
 		msg_type = PROTO_MSG_TYPE_INSPECT;
@@ -4004,6 +4042,8 @@ static void post_envelope(uint32_t session, uint16_t type, const void *raw, uint
 			dest.dest_type = login_type;
 			dest.dest_id = login_id;
 		}
+	} else {
+		return;
 	}
 	length = (uint32_t)sizeof dest + nbytes;
 	buf = malloc(length == 0 ? 1u : length);
@@ -4048,6 +4088,9 @@ static int take_envelope(int fd, uint32_t session, uint16_t type, uint32_t nbyte
 	if (type == (uint16_t)PROTO_VIEW_DESIRE && player && proto_desire_ok(raw, nbytes))
 		post = 1;
 	if (type == (uint16_t)PROTO_VIEW_INSPECT && !player && proto_inspect_ok(raw, nbytes))
+		post = 1;
+	if (type == (uint16_t)PROTO_VIEW_INSPECT_REQUEST && player &&
+	    proto_inspect_request_ok(raw, nbytes))
 		post = 1;
 	if (post)
 		post_envelope(session, type, raw, nbytes);
@@ -4374,7 +4417,9 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 			__atomic_store_n(&control_region->reserved1, 1u, __ATOMIC_RELEASE);
 		return TAKE_HEARTBEAT;
 	}
-	if (frame.type == (uint16_t)PROTO_VIEW_DESIRE || frame.type == (uint16_t)PROTO_VIEW_INSPECT)
+	if (frame.type == (uint16_t)PROTO_VIEW_DESIRE ||
+	    frame.type == (uint16_t)PROTO_VIEW_INSPECT ||
+	    frame.type == (uint16_t)PROTO_VIEW_INSPECT_REQUEST)
 		return take_envelope(fd, session, frame.type, frame.nbytes);
 	if (frame.type == (uint16_t)PROTO_VIEW_CHAT) {
 		unsigned char raw[sizeof(struct proto_chat) + PROTO_CHAT_MAX];

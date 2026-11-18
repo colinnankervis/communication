@@ -73,10 +73,11 @@ void bus_clear_actors(uint32_t slot);
 int bus_actor_dest(uint64_t actor_id, uint32_t *login_type, uint64_t *login_id);
 int bus_account_dest(uint64_t account, uint32_t *login_type, uint64_t *login_id);
 
-/* Post a desire or inspect slot. payload is the address header and
- * then the public record. type is PROTO_MSG_TYPE_DESIRE or
- * PROTO_MSG_TYPE_INSPECT. team_id is this session's team and may be 0.
- * A full ring drops the copy. Returns 0.
+/* Post a desire, inspect, or inspect-request slot. payload is the
+ * address header and then the public record. type is
+ * PROTO_MSG_TYPE_DESIRE, PROTO_MSG_TYPE_INSPECT, or
+ * PROTO_MSG_TYPE_INSPECT_REQUEST. team_id is this session's team
+ * and may be 0. A full ring drops the copy. Returns 0.
  */
 int bus_post_record(uint32_t slot, uint32_t type, const void *payload, uint32_t length);
 
@@ -86,6 +87,7 @@ int bus_post_record(uint32_t slot, uint32_t type, const void *payload, uint32_t 
  */
 int bus_take_desire(uint32_t slot, void *out, uint32_t cap, uint32_t *length);
 int bus_take_inspect(uint32_t slot, void *out, uint32_t cap, uint32_t *length);
+int bus_take_inspect_request(uint32_t slot, void *out, uint32_t cap, uint32_t *length);
 
 /* Logger sample of the ring this process posts (comm → message).
  * capacity 0 means the ring is not mapped. Does not take bus_mu.
