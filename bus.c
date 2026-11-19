@@ -595,7 +595,7 @@ int bus_account_dest(uint64_t account, uint32_t *login_type, uint64_t *login_id)
 }
 
 static void fill_name(struct proto_msg_name *dst, uint64_t object_id,
-		      const struct proto_map5_pub *pubs, uint32_t npub)
+		      const struct proto_map6_pub *pubs, uint32_t npub)
 {
 	uint32_t i;
 
@@ -605,7 +605,7 @@ static void fill_name(struct proto_msg_name *dst, uint64_t object_id,
 	for (i = 0; i < npub; i++) {
 		if (pubs[i].object_id != object_id)
 			continue;
-		if (pubs[i].name_len == 0 || pubs[i].name_len > PROTO_MAP5_NAME_MAX)
+		if (pubs[i].name_len == 0 || pubs[i].name_len > PROTO_MAP6_NAME_MAX)
 			return;
 		dst->name_len = pubs[i].name_len;
 		memcpy(dst->name, pubs[i].name, pubs[i].name_len);
@@ -615,7 +615,7 @@ static void fill_name(struct proto_msg_name *dst, uint64_t object_id,
 
 int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 		const struct proto_map6_cell *cells, const struct proto_map_object *objs,
-		uint32_t nobj, const struct proto_map5_pub *pubs, uint32_t npub,
+		uint32_t nobj, const struct proto_map6_pub *pubs, uint32_t npub,
 		uint64_t generation, uint64_t sim_tick)
 {
 	struct proto_msg_route route;
@@ -709,7 +709,7 @@ int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 static int apply_one(struct belief_map *belief, const unsigned char *payload, uint32_t length)
 {
 	struct proto_msg_route route;
-	struct proto_map5_pub *pubs = NULL;
+	struct proto_map6_pub *pubs = NULL;
 	const struct proto_map_object *objs;
 	const struct proto_msg_name *names;
 	size_t need;
@@ -733,7 +733,7 @@ static int apply_one(struct belief_map *belief, const unsigned char *payload, ui
 			return -1;
 		for (i = 0; i < route.nobj; i++) {
 			pubs[i].object_id = objs[i].object_id;
-			if (names[i].name_len == 0 || names[i].name_len > PROTO_MAP5_NAME_MAX)
+			if (names[i].name_len == 0 || names[i].name_len > PROTO_MAP6_NAME_MAX)
 				continue;
 			pubs[i].name_len = names[i].name_len;
 			memcpy(pubs[i].name, names[i].name, names[i].name_len);

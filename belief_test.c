@@ -101,7 +101,7 @@ static void test_merge_and_file(void)
 	       "clock keeps the object");
 	expect(at(map, 18, 18)->terrain_id == 6 && at(map, 18, 18)->watermark == 4, "clock keeps the cell");
 	{
-		struct proto_map5_pub pub;
+		struct proto_map6_pub pub;
 		uint16_t name_len = 0;
 		const uint8_t *stored;
 

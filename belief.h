@@ -70,7 +70,7 @@ int belief_flush(struct belief_map *map);
 int belief_merge(struct belief_map *map, const struct proto_view6_window *win,
 		 const struct proto_map6_cell *cells, uint32_t ncells,
 		 const struct proto_map_object *objs, uint32_t nobjs,
-		 const struct proto_map5_pub *pubs, uint32_t npubs,
+		 const struct proto_map6_pub *pubs, uint32_t npubs,
 		 uint64_t generation, uint64_t sim_tick);
 
 /* req NULL, or have_base 0, is a chunked full image. A matching
