@@ -150,8 +150,10 @@ a command or a heartbeat. The idle limit below still applies. A
 published map fills the snapshot from that chunk. The published
 image has spare object slots, and `object_count` is the live count.
 The actions message is `legal_actions` on the published image.
-This daemon reads `ruleset_name` from `--config` and calls that
-export. A missing key exits the process. ruleset5 offers an id
+This daemon reads `ruleset_name` from `--config` and calls
+`sim_ruleset6_export` when the name is `ruleset6`. A missing key
+exits the process. Any other name exits the process. A later
+ruleset is another export beside that call. ruleset6 offers an id
 only when the published affordance block has a target for this
 observer. W, A, S, and D are 5, 6, 7, and 8: up, left, down, and
 right. The frame nbytes is the actions record. The uint16 ids
@@ -159,13 +161,14 @@ follow and pad to 4 bytes. A command is queued only when its id is
 in that list. The admission check copies the published front, then
 calls `legal_actions` on that copy. HARVEST (9) is present when the published block lists that entity.
 DEPOSIT (10) is present for this account when the block lists at
-least one carried item. The snapshot header carries `ruleset_id` 5
+least one carried item. The snapshot header carries `ruleset_id` 6
 and `sim_tick`. HELLO does not. It does not send a hint. After the
 sequence check, the map copy starts at the published `front_offset`.
-Zero is the base of the mapping. The copy accepts magic `MAP5`,
-version 6. A ruleset5 image is one `proto_map5_image_bytes` copy
-for its cell count. The object modulus check is not used for that
-magic. When `ruleset_id` is 5, the bytes after the object list are
+Zero is the base of the mapping. The copy accepts magic `MAP6`.
+The wire view is the centered 9×9: `proto_view6_window`, then 81
+`proto_map6_cell` records, then the objects in that window. The
+trailer symbols are `proto_map6_*`. When `ruleset_id` is 6, the
+bytes after the object list are
 a name table: a count, then each positioned object's id and name.
 The affordance sets follow that table. `send_affords` takes the
 observer and omits another actor's entire DEPOSIT action, targets
@@ -219,8 +222,8 @@ the sequence and writes the authenticated account into `actor_id`.
 An id in the actions list occupies one slot on that session's
 queue. A full queue refuses that session only. This daemon does not
 move an object. It waits until the simulation has applied that
-slot, then sends a new snapshot and the same actions. ruleset5 sends the
-result frames described above, then that snapshot. A ruleset5 tick
+slot, then sends a new snapshot and the same actions. ruleset6 sends the
+result frames described above, then that snapshot. A ruleset6 tick
 publishes once, so one observation carries every result for this
 account from that tick. Any other id, including ENTER and LEAVE, is
 REJECT NOT_ALLOWED, the queue is unchanged, and no snapshot follows.

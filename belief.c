@@ -17,9 +17,9 @@ struct belief_map {
 	uint64_t sim_tick;
 	int flush;
 	struct proto_map6_cell *cells;
-	struct proto_map_object objects[PROTO_MAP5_OBJECT_CAP];
-	uint16_t name_len[PROTO_MAP5_OBJECT_CAP];
-	uint8_t name[PROTO_MAP5_OBJECT_CAP][PROTO_VIEW_NAME_MAX];
+	struct proto_map_object objects[PROTO_MAP6_OBJECT_CAP];
+	uint16_t name_len[PROTO_MAP6_OBJECT_CAP];
+	uint8_t name[PROTO_MAP6_OBJECT_CAP][PROTO_VIEW_NAME_MAX];
 	uint32_t object_count;
 	char path[PATH_MAX];
 };
@@ -470,7 +470,7 @@ static int load_file(struct belief_map *map)
 	if (hdr.magic != PROTO_MAP6_MAGIC ||
 	    hdr.version != (uint16_t)PROTO_MAP6_VERSION || hdr.reserved0 != 0 ||
 	    hdr.reserved1 != 0 || hdr.cell_count != expect ||
-	    hdr.object_count > PROTO_MAP5_OBJECT_CAP || hdr.world_gen != map->world_gen) {
+	    hdr.object_count > PROTO_MAP6_OBJECT_CAP || hdr.world_gen != map->world_gen) {
 		fclose(fp);
 		return -1;
 	}
@@ -630,7 +630,7 @@ static void drop_object(struct belief_map *map, uint32_t index)
  * A missing publication clears a name that was present.
  */
 static int copy_pub_name(struct belief_map *map, uint32_t index,
-			  const struct proto_map5_pub *pubs, uint32_t npubs)
+			  const struct proto_map6_pub *pubs, uint32_t npubs)
 {
 	uint32_t i;
 	uint16_t len = 0;
@@ -660,7 +660,7 @@ static int copy_pub_name(struct belief_map *map, uint32_t index,
 int belief_merge(struct belief_map *map, const struct proto_view6_window *win,
 		 const struct proto_map6_cell *cells, uint32_t ncells,
 		 const struct proto_map_object *objs, uint32_t nobjs,
-		 const struct proto_map5_pub *pubs, uint32_t npubs,
+		 const struct proto_map6_pub *pubs, uint32_t npubs,
 		 uint64_t generation, uint64_t sim_tick)
 {
 	uint32_t i;
@@ -723,7 +723,7 @@ int belief_merge(struct belief_map *map, const struct proto_view6_window *win,
 			continue;
 		slot = find_object(map, objs[i].object_id);
 		if (slot < 0) {
-			if (map->object_count >= PROTO_MAP5_OBJECT_CAP)
+			if (map->object_count >= PROTO_MAP6_OBJECT_CAP)
 				continue;
 			slot = (int)map->object_count;
 			map->object_count++;
@@ -843,7 +843,7 @@ static int encode_row(const struct belief_map *map, uint32_t y, uint32_t x0, uin
 {
 	struct proto_view_snapshot snap;
 	struct proto_view6_window win;
-	struct proto_map_object shown[PROTO_MAP5_OBJECT_CAP];
+	struct proto_map_object shown[PROTO_MAP6_OBJECT_CAP];
 	struct grow g;
 	uint32_t i;
 	uint32_t nshown = 0;
@@ -852,7 +852,7 @@ static int encode_row(const struct belief_map *map, uint32_t y, uint32_t x0, uin
 	memset(&g, 0, sizeof g);
 	memset(&snap, 0, sizeof snap);
 	memset(&win, 0, sizeof win);
-	for (i = 0; i < map->object_count && nshown < PROTO_MAP5_OBJECT_CAP; i++) {
+	for (i = 0; i < map->object_count && nshown < PROTO_MAP6_OBJECT_CAP; i++) {
 		const struct proto_map_object *obj = &map->objects[i];
 
 		if (obj->y != (int32_t)y || obj->x < (int32_t)x0 ||

@@ -51,7 +51,7 @@ static int make_ring(struct ring *ring)
 }
 
 static void fill_view(struct proto_view6_window *win, struct proto_map6_cell *cells,
-		      struct proto_map_object *obj, struct proto_map5_pub *pub)
+		      struct proto_map_object *obj, struct proto_map6_pub *pub)
 {
 	uint32_t i;
 
@@ -120,7 +120,7 @@ int main(void)
 	struct proto_view6_window win;
 	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
 	struct proto_map_object obj;
-	struct proto_map5_pub pub;
+	struct proto_map6_pub pub;
 	struct belief_map *sibling;
 	struct belief_map *other;
 	struct belief_map *clear;

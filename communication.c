@@ -47,7 +47,7 @@
  * the objects live at that generation. The actions message is the
  * ruleset's legal_actions on that image. The ruleset is the
  * ruleset_name in --config. A missing key is refused.
- * ruleset5 offers W, A, S, and D when the published affordance
+ * ruleset6 offers W, A, S, and D when the published affordance
  * set contains that id. A command with one of those ids is queued on that
  * connection's session. A player command is stamped with the session
  * account. A registered caste keeps the command's unit actor id when
@@ -57,7 +57,7 @@
  * the ring per actor. A second is PROTO_VIEW_REJECT_BUSY.
  * A player capability keeps the session account.
  * This process waits until the simulation applies that slot, then
- * sends a new snapshot and the same actions. ruleset5 sends a
+ * sends a new snapshot and the same actions. ruleset6 sends a
  * RESULT frame for each applied action of this account, and the
  * snapshot carries sim_tick plus a name table after the objects.
  * Any other id is
@@ -90,7 +90,6 @@
 
 #include "login/login.h"
 #include "region/region.h"
-#include "rulesets/ruleset5.h"
 #include "rulesets/ruleset6.h"
 #include "view/view.h"
 
@@ -391,7 +390,6 @@ static void note_magic(const char *name, uint32_t magic)
 static void note_build(void)
 {
 	const struct sim_ruleset *linked[] = {
-		sim_ruleset5_export(),
 		sim_ruleset6_export(),
 	};
 	size_t i;
@@ -405,12 +403,6 @@ static void note_build(void)
 			note("ruleset: %s abi %u\n", rs->name, rs->version);
 	}
 	note("PROTO_LAYOUT_VERSION %u\n", PROTO_LAYOUT_VERSION);
-	note_magic("PROTO_STORE5_MAGIC", PROTO_STORE5_MAGIC);
-	note("PROTO_STORE5_VERSION %u\n", PROTO_STORE5_VERSION);
-	note_magic("PROTO_MAP5_MAGIC", PROTO_MAP5_MAGIC);
-	note("PROTO_MAP5_VERSION %u\n", PROTO_MAP5_VERSION);
-	note_magic("PROTO_OBJ5_MAGIC", PROTO_OBJ5_MAGIC);
-	note("PROTO_OBJ5_VERSION %u\n", PROTO_OBJ5_VERSION);
 	note_magic("PROTO_STORE6_MAGIC", PROTO_STORE6_MAGIC);
 	note("PROTO_STORE6_VERSION %u\n", PROTO_STORE6_VERSION);
 	note_magic("PROTO_MAP6_MAGIC", PROTO_MAP6_MAGIC);
@@ -2039,59 +2031,18 @@ static int send_view(int fd, uint16_t type, const void *payload, uint32_t nbytes
 /* sent_gen receives the generation of the copy that was written.
  * The caller stores that, not a later load, so a move during the
  * send is still delivered on the next pass.
+ * MAP6 cells are 24 bytes and the header is 40. The trailer
+ * symbols are proto_map6_*.
  */
-static const struct proto_map5_tail *map5_tail(const unsigned char *image,
-					      const struct proto_map_chunk *chunk)
-{
-	size_t off = sizeof *chunk +
-		     (size_t)chunk->cell_count * sizeof(struct proto_map_cell) +
-		     (size_t)PROTO_MAP5_OBJECT_CAP * sizeof(struct proto_map_object);
-
-	return (const struct proto_map5_tail *)(image + off);
-}
-
-/* MAP6 cells are 24 bytes and the header is 40. Magic is read
- * before any other field. A MAP5 image still uses map5_tail.
- */
-static const struct proto_map5_tail *image_tail(const unsigned char *image,
+static const struct proto_map6_tail *image_tail(const unsigned char *image,
 					       const struct proto_map_chunk *chunk)
 {
-	if (chunk != NULL && chunk->magic == PROTO_MAP6_MAGIC) {
-		const struct proto_map6_chunk *m6 = (const struct proto_map6_chunk *)chunk;
-		size_t off = sizeof *m6 +
-			     (size_t)m6->cell_count * sizeof(struct proto_map6_cell) +
-			     (size_t)PROTO_MAP5_OBJECT_CAP * sizeof(struct proto_map_object);
+	const struct proto_map6_chunk *m6 = (const struct proto_map6_chunk *)chunk;
+	size_t off = sizeof *m6 +
+		     (size_t)m6->cell_count * sizeof(struct proto_map6_cell) +
+		     (size_t)PROTO_MAP6_OBJECT_CAP * sizeof(struct proto_map_object);
 
-		return (const struct proto_map5_tail *)(image + off);
-	}
-	return map5_tail(image, chunk);
-}
-
-static const struct proto_map5_publish *map5_publish(const unsigned char *image,
-						    const struct proto_map_chunk *chunk)
-{
-	const struct proto_map5_tail *tail = map5_tail(image, chunk);
-	const struct proto_map5_pub *pubs = (const struct proto_map5_pub *)(tail + 1);
-	const struct proto_map5_result *results =
-		(const struct proto_map5_result *)(pubs + PROTO_MAP5_OBJECT_CAP);
-	const struct proto_map5_affords *affords =
-		(const struct proto_map5_affords *)(results + PROTO_MAP5_RESULT_CAP);
-	const struct proto_map5_cargos *cargos = (const struct proto_map5_cargos *)(affords + 1);
-
-	return (const struct proto_map5_publish *)(cargos + 1);
-}
-
-static int map_image_ok(const struct proto_map_chunk *chunk, size_t image_n,
-			size_t tail, size_t need)
-{
-	(void)tail;
-	(void)need;
-	if (chunk->magic != PROTO_MAP5_MAGIC || chunk->version != (uint16_t)PROTO_MAP5_VERSION)
-		return 0;
-	if (chunk->cell_count > PROTO_VIEW_MAX_CELLS ||
-	    chunk->object_count > PROTO_MAP5_OBJECT_CAP)
-		return 0;
-	return image_n == proto_map5_image_bytes(chunk->cell_count);
+	return (const struct proto_map6_tail *)(image + off);
 }
 
 /* The connection thread owns admitted[]. Another thread reads
@@ -2250,7 +2201,7 @@ static int emit_roster(int fd, int slot, const struct proto_map_object *objects,
 	c = &conns[slot];
 	if (!c->on || !c->agent || !c->registered || c->caste_id == 0)
 		return 0;
-	if (count > PROTO_MAP5_OBJECT_CAP)
+	if (count > PROTO_MAP6_OBJECT_CAP)
 		return -1;
 	memset(live, 0, sizeof live);
 	for (o = 0; o < count; o++) {
@@ -2322,22 +2273,23 @@ static int emit_roster(int fd, int slot, const struct proto_map_object *objects,
  * socket that admitted that actor. A player result stays on the
  * account.
  */
-static int send_ruleset5_results(int fd, int slot, const unsigned char *image,
+static int send_ruleset6_results(int fd, int slot, const unsigned char *image,
 				 const struct proto_map_chunk *chunk, uint64_t observer)
 {
-	const struct proto_map5_tail *tail;
-	const struct proto_map5_pub *pubs;
-	const struct proto_map5_result *results;
+	const struct proto_map6_tail *tail;
+	const struct proto_map6_pub *pubs;
+	const struct proto_map6_result *results;
 	uint32_t i;
 
-	if ((chunk->magic != PROTO_MAP5_MAGIC && chunk->magic != PROTO_MAP6_MAGIC) ||
-	    observer == 0)
+	if (observer == 0)
 		return 0;
-	tail = image_tail(image, chunk);
-	if (tail->result_count > PROTO_MAP5_RESULT_CAP || tail->pub_count > PROTO_MAP5_OBJECT_CAP)
+	if (chunk->magic != PROTO_MAP6_MAGIC)
 		return -1;
-	pubs = (const struct proto_map5_pub *)(tail + 1);
-	results = (const struct proto_map5_result *)(pubs + PROTO_MAP5_OBJECT_CAP);
+	tail = image_tail(image, chunk);
+	if (tail->result_count > PROTO_MAP6_RESULT_CAP || tail->pub_count > PROTO_MAP6_OBJECT_CAP)
+		return -1;
+	pubs = (const struct proto_map6_pub *)(tail + 1);
+	results = (const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
 	for (i = 0; i < tail->result_count; i++) {
 		struct proto_view_result body;
 
@@ -2429,51 +2381,6 @@ static int buf_add(struct bytebuf *b, const void *src, size_t n)
 static int send_actions(struct bytebuf *out, const struct proto_map_chunk *image,
 			uint64_t observer);
 
-/* Bytes after the object list. Not a frame. count, then each name. */
-static int send_name_table(struct bytebuf *out, const unsigned char *image,
-			   const struct proto_map_chunk *chunk)
-{
-	const struct proto_map5_tail *tail;
-	const struct proto_map5_pub *pubs;
-	struct proto_view_names hdr;
-	uint32_t i;
-	uint32_t n = 0;
-
-	tail = image_tail(image, chunk);
-	if (tail->pub_count > PROTO_MAP5_OBJECT_CAP)
-		return -1;
-	pubs = (const struct proto_map5_pub *)(tail + 1);
-	for (i = 0; i < tail->pub_count; i++) {
-		if (pubs[i].name_len > 0 && pubs[i].name_len <= PROTO_VIEW_NAME_MAX)
-			n++;
-	}
-	memset(&hdr, 0, sizeof hdr);
-	hdr.count = n;
-	if (buf_add(out, &hdr, sizeof hdr) != 0)
-		return -1;
-	for (i = 0; i < tail->pub_count; i++) {
-		struct proto_view_name name;
-		unsigned char pad[4];
-		uint16_t len;
-		size_t pad_n;
-
-		len = pubs[i].name_len;
-		if (len == 0 || len > PROTO_VIEW_NAME_MAX)
-			continue;
-		memset(&name, 0, sizeof name);
-		memset(pad, 0, sizeof pad);
-		name.object_id = pubs[i].object_id;
-		name.len = len;
-		if (buf_add(out, &name, sizeof name) != 0 ||
-		    buf_add(out, pubs[i].name, len) != 0)
-			return -1;
-		pad_n = (4u - ((size_t)len % 4u)) % 4u;
-		if (pad_n != 0 && buf_add(out, pad, pad_n) != 0)
-			return -1;
-	}
-	return 0;
-}
-
 /* Live prefix of the cache affordance block. Another actor's
  * entire DEPOSIT, KICK, DESTROY, CREATE, MODIFY_TERRAIN, PAUSE,
  * UNPAUSE, TRACE_MODE, and TRACE_TARGET action is omitted.
@@ -2484,40 +2391,40 @@ static int send_name_table(struct bytebuf *out, const unsigned char *image,
 static int send_affords(struct bytebuf *out, const unsigned char *image,
 			const struct proto_map_chunk *chunk, uint64_t observer)
 {
-	const struct proto_map5_tail *tail;
-	const struct proto_map5_pub *pubs;
-	const struct proto_map5_result *results;
-	const struct proto_map5_affords *map;
+	const struct proto_map6_tail *tail;
+	const struct proto_map6_pub *pubs;
+	const struct proto_map6_result *results;
+	const struct proto_map6_affords *map;
 	struct proto_view_affords hdr;
-	uint8_t keep[PROTO_MAP5_AFFORD_ACTORS][PROTO_MAP5_AFFORD_ACTIONS];
-	uint16_t keep_n[PROTO_MAP5_AFFORD_ACTORS];
+	uint8_t keep[PROTO_MAP6_AFFORD_ACTORS][PROTO_MAP6_AFFORD_ACTIONS];
+	uint16_t keep_n[PROTO_MAP6_AFFORD_ACTORS];
 	uint32_t actors = 0;
 	uint32_t a;
 
-	if (chunk->magic != PROTO_MAP5_MAGIC && chunk->magic != PROTO_MAP6_MAGIC)
+	if (chunk->magic != PROTO_MAP6_MAGIC)
 		return -1;
 	tail = image_tail(image, chunk);
-	if (tail->pub_count > PROTO_MAP5_OBJECT_CAP || tail->result_count > PROTO_MAP5_RESULT_CAP)
+	if (tail->pub_count > PROTO_MAP6_OBJECT_CAP || tail->result_count > PROTO_MAP6_RESULT_CAP)
 		return -1;
-	pubs = (const struct proto_map5_pub *)(tail + 1);
-	results = (const struct proto_map5_result *)(pubs + PROTO_MAP5_OBJECT_CAP);
-	map = (const struct proto_map5_affords *)(results + PROTO_MAP5_RESULT_CAP);
-	if (map->actor_count > PROTO_MAP5_AFFORD_ACTORS)
+	pubs = (const struct proto_map6_pub *)(tail + 1);
+	results = (const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
+	map = (const struct proto_map6_affords *)(results + PROTO_MAP6_RESULT_CAP);
+	if (map->actor_count > PROTO_MAP6_AFFORD_ACTORS)
 		return -1;
 	memset(keep, 0, sizeof keep);
 	memset(keep_n, 0, sizeof keep_n);
 	for (a = 0; a < map->actor_count; a++) {
-		const struct proto_map5_afford_actor *actor = &map->actors[a];
+		const struct proto_map6_afford_actor *actor = &map->actors[a];
 		uint32_t i;
 
-		if (actor->action_count > PROTO_MAP5_AFFORD_ACTIONS)
+		if (actor->action_count > PROTO_MAP6_AFFORD_ACTIONS)
 			return -1;
 		if (actor->actor_id != observer)
 			continue;
 		for (i = 0; i < actor->action_count; i++) {
-			const struct proto_map5_afford_action *act = &actor->actions[i];
+			const struct proto_map6_afford_action *act = &actor->actions[i];
 
-			if (act->target_count > PROTO_MAP5_AFFORD_TARGETS)
+			if (act->target_count > PROTO_MAP6_AFFORD_TARGETS)
 				return -1;
 			keep[a][i] = 1;
 			keep_n[a]++;
@@ -2530,7 +2437,7 @@ static int send_affords(struct bytebuf *out, const unsigned char *image,
 	if (buf_add(out, &hdr, sizeof hdr) != 0)
 		return -1;
 	for (a = 0; a < map->actor_count; a++) {
-		const struct proto_map5_afford_actor *actor = &map->actors[a];
+		const struct proto_map6_afford_actor *actor = &map->actors[a];
 		struct proto_view_afford_actor ahead;
 		uint32_t i;
 
@@ -2542,7 +2449,7 @@ static int send_affords(struct bytebuf *out, const unsigned char *image,
 		if (buf_add(out, &ahead, sizeof ahead) != 0)
 			return -1;
 		for (i = 0; i < actor->action_count; i++) {
-			const struct proto_map5_afford_action *act = &actor->actions[i];
+			const struct proto_map6_afford_action *act = &actor->actions[i];
 			struct proto_view_afford_action ahdr;
 			uint32_t t;
 
@@ -2568,34 +2475,34 @@ static int send_affords(struct bytebuf *out, const unsigned char *image,
 static int send_cargo(struct bytebuf *out, const unsigned char *image,
 		      const struct proto_map_chunk *chunk, uint64_t cargo_id)
 {
-	const struct proto_map5_tail *tail;
-	const struct proto_map5_pub *pubs;
-	const struct proto_map5_result *results;
-	const struct proto_map5_affords *map;
-	const struct proto_map5_cargos *cargos;
-	const struct proto_map5_cargo_pack *pack = NULL;
+	const struct proto_map6_tail *tail;
+	const struct proto_map6_pub *pubs;
+	const struct proto_map6_result *results;
+	const struct proto_map6_affords *map;
+	const struct proto_map6_cargos *cargos;
+	const struct proto_map6_cargo_pack *pack = NULL;
 	struct proto_view_cargo hdr;
 	uint32_t i;
 
-	if (chunk->magic != PROTO_MAP5_MAGIC && chunk->magic != PROTO_MAP6_MAGIC)
+	if (chunk->magic != PROTO_MAP6_MAGIC)
 		return -1;
 	tail = image_tail(image, chunk);
-	if (tail->pub_count > PROTO_MAP5_OBJECT_CAP || tail->result_count > PROTO_MAP5_RESULT_CAP)
+	if (tail->pub_count > PROTO_MAP6_OBJECT_CAP || tail->result_count > PROTO_MAP6_RESULT_CAP)
 		return -1;
-	pubs = (const struct proto_map5_pub *)(tail + 1);
-	results = (const struct proto_map5_result *)(pubs + PROTO_MAP5_OBJECT_CAP);
-	map = (const struct proto_map5_affords *)(results + PROTO_MAP5_RESULT_CAP);
-	cargos = (const struct proto_map5_cargos *)(map + 1);
-	if (cargos->pack_count > PROTO_MAP5_CARGO_PACKS)
+	pubs = (const struct proto_map6_pub *)(tail + 1);
+	results = (const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
+	map = (const struct proto_map6_affords *)(results + PROTO_MAP6_RESULT_CAP);
+	cargos = (const struct proto_map6_cargos *)(map + 1);
+	if (cargos->pack_count > PROTO_MAP6_CARGO_PACKS)
 		return -1;
 	for (i = 0; i < cargos->pack_count; i++) {
-		const struct proto_map5_cargo_pack *one = &cargos->packs[i];
+		const struct proto_map6_cargo_pack *one = &cargos->packs[i];
 		uint32_t k;
 
-		if (one->count > PROTO_MAP5_CARGO_CAP)
+		if (one->count > PROTO_MAP6_CARGO_CAP)
 			return -1;
 		for (k = 0; k < one->count; k++) {
-			if (one->items[k].name_len > PROTO_MAP5_NAME_MAX)
+			if (one->items[k].name_len > PROTO_MAP6_NAME_MAX)
 				return -1;
 		}
 		if (pack == NULL && one->account_id == cargo_id)
@@ -2603,7 +2510,7 @@ static int send_cargo(struct bytebuf *out, const unsigned char *image,
 	}
 	memset(&hdr, 0, sizeof hdr);
 	hdr.account_id = cargo_id;
-	hdr.cap = PROTO_MAP5_CARGO_CAP;
+	hdr.cap = PROTO_MAP6_CARGO_CAP;
 	if (pack != NULL) {
 		hdr.count = pack->count;
 		hdr.cap = pack->cap;
@@ -2613,7 +2520,7 @@ static int send_cargo(struct bytebuf *out, const unsigned char *image,
 	if (pack == NULL)
 		return 0;
 	for (i = 0; i < pack->count; i++) {
-		const struct proto_map5_cargo_item *src = &pack->items[i];
+		const struct proto_map6_cargo_item *src = &pack->items[i];
 		struct proto_view_cargo_item item;
 		unsigned char pad[4];
 		uint16_t len;
@@ -2642,23 +2549,20 @@ static int send_cargo(struct bytebuf *out, const unsigned char *image,
 static uint64_t actor_version(const unsigned char *image, const struct proto_map_chunk *chunk,
 			      const struct proto_map_object *objects, uint64_t actor)
 {
-	const struct proto_map5_tail *mtail;
-	const struct proto_map5_pub *mpubs;
+	const struct proto_map6_tail *mtail;
+	const struct proto_map6_pub *mpubs;
 	uint32_t i;
 	uint32_t n;
 
 	if (image == NULL || chunk == NULL || actor == 0)
 		return 0;
-	if (chunk->magic != PROTO_MAP5_MAGIC && chunk->magic != PROTO_MAP6_MAGIC)
+	if (chunk->magic != PROTO_MAP6_MAGIC)
 		return 0;
 	mtail = image_tail(image, chunk);
-	if (mtail->pub_count > PROTO_MAP5_OBJECT_CAP)
+	if (mtail->pub_count > PROTO_MAP6_OBJECT_CAP)
 		return 0;
-	mpubs = (const struct proto_map5_pub *)(mtail + 1);
-	if (chunk->magic == PROTO_MAP6_MAGIC)
-		n = ((const struct proto_map6_chunk *)chunk)->object_count;
-	else
-		n = chunk->object_count;
+	mpubs = (const struct proto_map6_pub *)(mtail + 1);
+	n = ((const struct proto_map6_chunk *)chunk)->object_count;
 	if (n > mtail->pub_count)
 		n = mtail->pub_count;
 	for (i = 0; i < n; i++) {
@@ -2691,59 +2595,6 @@ static int keep_delta_op(uint16_t code, const uint8_t *body, uint32_t n, uint64_
 	return 0;
 }
 
-static int append_delta(struct bytebuf *out, const struct proto_map5_publish *block,
-			const struct proto_view_snapshot *snap, uint64_t actor)
-{
-	uint8_t kept[PROTO_DELTA_MAX];
-	uint32_t kept_n = 0;
-	uint32_t op_count = 0;
-	uint32_t off = 0;
-	uint32_t i;
-	struct proto_view_delta delta;
-
-	if (block->reserved != 0 || block->op_bytes > PROTO_DELTA_MAX)
-		return -1;
-	for (i = 0; i < block->op_count; i++) {
-		struct proto_delta_op op;
-		int keep = 0;
-
-		if (off > block->op_bytes || sizeof op > block->op_bytes - off)
-			return -1;
-		memcpy(&op, block->ops + off, sizeof op);
-		off += (uint32_t)sizeof op;
-		if (op.reserved != 0 || op.nbytes > block->op_bytes - off)
-			return -1;
-		if (keep_delta_op(op.code, block->ops + off, op.nbytes, actor, &keep) != 0)
-			return -1;
-		if (keep) {
-			if (kept_n + sizeof op + op.nbytes > PROTO_DELTA_MAX)
-				return -1;
-			memcpy(kept + kept_n, &op, sizeof op);
-			kept_n += (uint32_t)sizeof op;
-			if (op.nbytes != 0)
-				memcpy(kept + kept_n, block->ops + off, op.nbytes);
-			kept_n += op.nbytes;
-			op_count++;
-		}
-		off += op.nbytes;
-	}
-	if (off != block->op_bytes)
-		return -1;
-	memset(&delta, 0, sizeof delta);
-	delta.generation = snap->generation;
-	delta.flags = snap->flags & (uint32_t)~PROTO_VIEW_MORE;
-	delta.op_count = op_count;
-	delta.ruleset_id = snap->ruleset_id;
-	delta.sim_tick = snap->sim_tick;
-	delta.base_world_version = block->base_world_version;
-	delta.world_version = block->world_version;
-	delta.agent_version = snap->agent_version;
-	if (buf_add(out, &delta, sizeof delta) != 0 ||
-	    (kept_n != 0 && buf_add(out, kept, kept_n) != 0))
-		return -1;
-	return 0;
-}
-
 static int append_snapshot(struct bytebuf *out, const struct proto_view_snapshot *snap,
 			   const unsigned char *image, const struct proto_map_chunk *chunk,
 			   const struct proto_map_cell *cells, const struct proto_map_object *objects,
@@ -2760,11 +2611,6 @@ static int append_snapshot(struct bytebuf *out, const struct proto_view_snapshot
 		return -1;
 	if (chunk != NULL && chunk->object_count != 0 &&
 	    buf_add(out, objects, (size_t)chunk->object_count * sizeof *objects) != 0)
-		return -1;
-	if (one.ruleset_id == 5u && chunk != NULL &&
-	    (send_name_table(out, image, chunk) != 0 ||
-	     send_affords(out, image, chunk, actor) != 0 ||
-	     send_cargo(out, image, chunk, actor) != 0))
 		return -1;
 	if (chunk == NULL) {
 		struct proto_view_actions acts;
@@ -2851,16 +2697,16 @@ static void map6_center(const struct proto_map_object *objects, uint32_t n, uint
 	}
 }
 
-static const struct proto_map5_publish *publish_at(const struct proto_map5_tail *tail)
+static const struct proto_map6_publish *publish_at(const struct proto_map6_tail *tail)
 {
-	const struct proto_map5_pub *pubs = (const struct proto_map5_pub *)(tail + 1);
-	const struct proto_map5_result *results =
-		(const struct proto_map5_result *)(pubs + PROTO_MAP5_OBJECT_CAP);
-	const struct proto_map5_affords *affords =
-		(const struct proto_map5_affords *)(results + PROTO_MAP5_RESULT_CAP);
-	const struct proto_map5_cargos *cargos = (const struct proto_map5_cargos *)(affords + 1);
+	const struct proto_map6_pub *pubs = (const struct proto_map6_pub *)(tail + 1);
+	const struct proto_map6_result *results =
+		(const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
+	const struct proto_map6_affords *affords =
+		(const struct proto_map6_affords *)(results + PROTO_MAP6_RESULT_CAP);
+	const struct proto_map6_cargos *cargos = (const struct proto_map6_cargos *)(affords + 1);
 
-	return (const struct proto_map5_publish *)(cargos + 1);
+	return (const struct proto_map6_publish *)(cargos + 1);
 }
 
 /* rewrite is set when an object moved out of this window. The
@@ -2921,7 +2767,7 @@ static int map6_keep_op(uint16_t code, const uint8_t *body, uint32_t n, int32_t 
 	return keep_delta_op(code, body, n, actor, keep);
 }
 
-static int send_window_names(struct bytebuf *out, const struct proto_map5_pub *pubs,
+static int send_window_names(struct bytebuf *out, const struct proto_map6_pub *pubs,
 			     uint32_t pub_n, const struct proto_map_object *objects, uint32_t nobj,
 			     int32_t ox, int32_t oy)
 {
@@ -2974,9 +2820,9 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 	struct proto_map6_chunk hdr;
 	const struct proto_map6_chunk *m6;
 	const struct proto_map_object *objects;
-	const struct proto_map5_tail *tail;
-	const struct proto_map5_pub *pubs;
-	const struct proto_map5_publish *block = NULL;
+	const struct proto_map6_tail *tail;
+	const struct proto_map6_pub *pubs;
+	const struct proto_map6_publish *block = NULL;
 	struct proto_view_snapshot snap;
 	uint64_t actors[PROTO_ACTOR_CAP];
 	int32_t origins_x[PROTO_ACTOR_CAP];
@@ -2996,7 +2842,7 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 	memcpy(&hdr, image, sizeof hdr);
 	if (hdr.magic != PROTO_MAP6_MAGIC || hdr.version != (uint16_t)PROTO_MAP6_VERSION ||
 	    hdr.reserved0 != 0 || hdr.reserved1 != 0 || hdr.cell_count == 0 ||
-	    hdr.cell_count > PROTO_MAP6_CELL_CAP || hdr.object_count > PROTO_MAP5_OBJECT_CAP ||
+	    hdr.cell_count > PROTO_MAP6_CELL_CAP || hdr.object_count > PROTO_MAP6_OBJECT_CAP ||
 	    game_map_n != proto_map6_image_bytes(hdr.cell_count)) {
 		free(image);
 		return -1;
@@ -3006,18 +2852,18 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 						    (size_t)m6->cell_count *
 							    sizeof(struct proto_map6_cell));
 	tail = image_tail(image, (const struct proto_map_chunk *)m6);
-	if (tail->pub_count > PROTO_MAP5_OBJECT_CAP || tail->result_count > PROTO_MAP5_RESULT_CAP) {
+	if (tail->pub_count > PROTO_MAP6_OBJECT_CAP || tail->result_count > PROTO_MAP6_RESULT_CAP) {
 		free(image);
 		return -1;
 	}
-	pubs = (const struct proto_map5_pub *)(tail + 1);
+	pubs = (const struct proto_map6_pub *)(tail + 1);
 	generation = m6->generation;
 	if (sent_gen != NULL)
 		*sent_gen = generation;
 	if (slot >= 0 && (uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP &&
 	    conns[slot].agent && conns[slot].registered && conns[slot].caste_id >= 1)
 		caste = 1;
-	if (send_ruleset5_results(fd, slot, image, (const struct proto_map_chunk *)m6,
+	if (send_ruleset6_results(fd, slot, image, (const struct proto_map_chunk *)m6,
 				  observer) != 0 ||
 	    emit_roster(fd, slot, objects, m6->object_count) != 0) {
 		free(image);
@@ -3282,27 +3128,12 @@ static int send_observation(int fd, int slot, uint64_t observer, uint64_t *sent_
 			    struct belief_map *belief)
 {
 	struct proto_view_snapshot snap;
-	struct proto_map_chunk chunk;
 	unsigned char *image = NULL;
-	const struct proto_map_cell *cells = NULL;
-	const struct proto_map_object *objects = NULL;
-	size_t need;
-	size_t tail;
-	uint64_t generation = 0;
-	uint64_t actors[PROTO_ACTOR_CAP];
-	uint32_t nactors = 0;
-	int caste = 0;
 	int stable = 0;
-	int use_delta = 0;
-	const struct proto_map5_publish *block = NULL;
 
 	memset(&snap, 0, sizeof snap);
-	memset(&chunk, 0, sizeof chunk);
 	if (sent_gen != NULL)
 		*sent_gen = 0;
-	if (slot >= 0 && (uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP &&
-	    conns[slot].agent && conns[slot].registered && conns[slot].caste_id >= 1)
-		caste = 1;
 	if (game_map == NULL) {
 		uint8_t entry[256];
 		struct bytebuf buf;
@@ -3350,135 +3181,8 @@ static int send_observation(int fd, int slot, uint64_t observer, uint64_t *sent_
 			return send_map6_view(fd, slot, observer, sent_gen, have_base, image,
 					      belief);
 	}
-	memcpy(&chunk, image, sizeof chunk);
-	need = sizeof chunk;
-	need += (size_t)chunk.cell_count * sizeof(struct proto_map_cell);
-	need += (size_t)chunk.object_count * sizeof(struct proto_map_object);
-	tail = sizeof chunk + (size_t)chunk.cell_count * sizeof(struct proto_map_cell);
-	if (!map_image_ok(&chunk, game_map_n, tail, need)) {
-		free(image);
-		return -1;
-	}
-	generation = chunk.generation;
-	if (sent_gen != NULL)
-		*sent_gen = generation;
-	cells = (const struct proto_map_cell *)(image + sizeof chunk);
-	objects = (const struct proto_map_object *)((const unsigned char *)cells +
-						    (size_t)chunk.cell_count * sizeof *cells);
-	snap.generation = generation;
-	snap.cell_count = chunk.cell_count;
-	snap.object_count = chunk.object_count;
-	if ((chunk.flags & PROTO_MAP_PAUSED) != 0)
-		snap.flags |= (uint32_t)PROTO_VIEW_PAUSED;
-	if ((chunk.flags & PROTO_MAP_PAUSE_GM) != 0)
-		snap.flags |= (uint32_t)PROTO_VIEW_PAUSE_GM;
-	if (ruleset != NULL && ruleset->name != NULL &&
-	    strcmp(ruleset->name, "ruleset5") == 0)
-		snap.ruleset_id = 5u;
-	if (chunk.magic == PROTO_MAP5_MAGIC) {
-		const struct proto_map5_tail *mtail = map5_tail(image, &chunk);
-
-		if (mtail->pub_count <= PROTO_MAP5_OBJECT_CAP) {
-			snap.sim_tick = mtail->sim_tick;
-			snap.world_version = mtail->world_version;
-		}
-	}
-	if (send_ruleset5_results(fd, slot, image, &chunk, observer) != 0 ||
-	    emit_roster(fd, slot, objects, chunk.object_count) != 0) {
-		free(image);
-		return -1;
-	}
-	if (caste) {
-		uint32_t i;
-
-		for (i = 0; i < PROTO_ACTOR_CAP; i++) {
-			if (conns[slot].admitted[i].actor_id == 0)
-				continue;
-			actors[nactors++] = conns[slot].admitted[i].actor_id;
-		}
-	} else if (observer != 0) {
-		actors[nactors++] = observer;
-	}
-	if (have_base != NULL && *have_base != 0 && chunk.magic == PROTO_MAP5_MAGIC) {
-		block = map5_publish(image, &chunk);
-		if (block->kind == (uint32_t)PROTO_PUBLISH_DELTA)
-			use_delta = 1;
-		else if (block->kind != (uint32_t)PROTO_PUBLISH_FULL) {
-			free(image);
-			return -1;
-		}
-	}
-	{
-		uint8_t *pack;
-		uint32_t pack_n = 0;
-		uint32_t pack_cap;
-		struct bytebuf buf;
-		struct proto_view_bundle bundle;
-		struct proto_frame frame;
-		uint32_t i;
-
-		pack_cap = (uint32_t)sizeof bundle +
-			   nactors * ((uint32_t)sizeof(struct proto_view_bundle_entry) + COMM_ENTRY_MAX);
-		pack = malloc(pack_cap);
-		if (pack == NULL) {
-			free(image);
-			return -1;
-		}
-		memset(&bundle, 0, sizeof bundle);
-		bundle.generation = generation;
-		bundle.count = nactors;
-		memcpy(pack, &bundle, sizeof bundle);
-		pack_n = (uint32_t)sizeof bundle;
-		for (i = 0; i < nactors; i++) {
-			struct proto_view_bundle_entry ent;
-			uint32_t start;
-
-			memset(&ent, 0, sizeof ent);
-			ent.actor_id = actors[i];
-			ent.kind = (uint16_t)(use_delta ? PROTO_VIEW_DELTA : PROTO_VIEW_SNAPSHOT);
-			snap.agent_version = actor_version(image, &chunk, objects, actors[i]);
-			start = pack_n + (uint32_t)sizeof ent;
-			if (start > pack_cap) {
-				free(pack);
-				free(image);
-				return -1;
-			}
-			buf.p = pack + start;
-			buf.n = 0;
-			buf.cap = pack_cap - start;
-			if (use_delta) {
-				if (append_delta(&buf, block, &snap, actors[i]) != 0) {
-					free(pack);
-					free(image);
-					return -1;
-				}
-			} else if (append_snapshot(&buf, &snap, image, &chunk, cells, objects,
-						   actors[i]) != 0) {
-				free(pack);
-				free(image);
-				return -1;
-			}
-			ent.nbytes = buf.n;
-			memcpy(pack + pack_n, &ent, sizeof ent);
-			pack_n = start + buf.n;
-		}
-		memset(&frame, 0, sizeof frame);
-		frame.magic = PROTO_VIEW_MAGIC;
-		frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
-		frame.type = (uint16_t)PROTO_VIEW_BUNDLE;
-		frame.nbytes = pack_n;
-		if (write_full(fd, &frame, sizeof frame) != 0 ||
-		    (pack_n != 0 && write_full(fd, pack, pack_n) != 0)) {
-			free(pack);
-			free(image);
-			return -1;
-		}
-		free(pack);
-	}
-	if (have_base != NULL)
-		*have_base = 1;
 	free(image);
-	return 0;
+	return -1;
 }
 
 /* The actions record is inside the snapshot payload. The ids follow,
@@ -4982,9 +4686,9 @@ static void close_removed(int slot, uint32_t seq, uint64_t actor)
 {
 	unsigned char *image;
 	const struct proto_map_chunk *chunk;
-	const struct proto_map5_tail *tail;
-	const struct proto_map5_pub *pubs;
-	const struct proto_map5_result *results;
+	const struct proto_map6_tail *tail;
+	const struct proto_map6_pub *pubs;
+	const struct proto_map6_result *results;
 	uint32_t i;
 
 	if (!sender_is_master(slot) || game_map == NULL || game_map_n == 0)
@@ -5003,24 +4707,24 @@ static void close_removed(int slot, uint32_t seq, uint64_t actor)
 		if (m6->version != (uint16_t)PROTO_MAP6_VERSION || m6->reserved0 != 0 ||
 		    m6->reserved1 != 0 || m6->cell_count == 0 ||
 		    m6->cell_count > PROTO_MAP6_CELL_CAP ||
-		    m6->object_count > PROTO_MAP5_OBJECT_CAP ||
+		    m6->object_count > PROTO_MAP6_OBJECT_CAP ||
 		    game_map_n != proto_map6_image_bytes(m6->cell_count)) {
 			free(image);
 			return;
 		}
-	} else if (!map_image_ok(chunk, game_map_n, 0, 0)) {
+	} else {
 		free(image);
 		return;
 	}
 	tail = image_tail(image, chunk);
-	if (tail->result_count > PROTO_MAP5_RESULT_CAP || tail->pub_count > PROTO_MAP5_OBJECT_CAP) {
+	if (tail->result_count > PROTO_MAP6_RESULT_CAP || tail->pub_count > PROTO_MAP6_OBJECT_CAP) {
 		free(image);
 		return;
 	}
-	pubs = (const struct proto_map5_pub *)(tail + 1);
-	results = (const struct proto_map5_result *)(pubs + PROTO_MAP5_OBJECT_CAP);
+	pubs = (const struct proto_map6_pub *)(tail + 1);
+	results = (const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
 	for (i = 0; i < tail->result_count; i++) {
-		const struct proto_map5_result *row = &results[i];
+		const struct proto_map6_result *row = &results[i];
 
 		if (row->seq != seq || row->actor_id != actor || row->target_id == 0)
 			continue;
@@ -5461,12 +5165,9 @@ static int ruleset_ok(const struct sim_ruleset *candidate, const char *name)
 static const struct sim_ruleset *match_ruleset(const char *name)
 {
 	const struct sim_ruleset *ruleset6 = sim_ruleset6_export();
-	const struct sim_ruleset *ruleset5 = sim_ruleset5_export();
 
 	if (ruleset_ok(ruleset6, name))
 		return ruleset6;
-	if (ruleset_ok(ruleset5, name))
-		return ruleset5;
 	return NULL;
 }
 

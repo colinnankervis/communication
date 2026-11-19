@@ -13,7 +13,7 @@
 struct proto_view6_window;
 struct proto_map6_cell;
 struct proto_map_object;
-struct proto_map5_pub;
+struct proto_map6_pub;
 
 /* 0 the rings are mapped and the thread is running. -1 they are
  * not a message ring. read_fd is message → comm. write_fd is
@@ -35,7 +35,7 @@ void bus_unbind(uint32_t slot);
 int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 		const struct proto_map6_cell *cells,
 		const struct proto_map_object *objs, uint32_t nobj,
-		const struct proto_map5_pub *pubs, uint32_t npub,
+		const struct proto_map6_pub *pubs, uint32_t npub,
 		uint64_t generation, uint64_t sim_tick);
 
 /* Merge queued viewports into this session's map. 1 when the
