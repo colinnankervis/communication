@@ -132,7 +132,7 @@ _Static_assert(sizeof(struct proto_view_command) == sizeof(struct proto_action),
 _Static_assert(sizeof(struct proto_view_rejection) == 72u, "view rejection");
 _Static_assert(sizeof(struct proto_view_say) == 112u, "say record");
 
-#define COMM_CNF "/etc/gamed/communication.cnf"
+static const char *comm_cnf = "/etc/gamed/communication.cnf";
 #define COMM_IDLE_SEC 600
 #define COMM_WATCH_MS 100
 
@@ -368,7 +368,7 @@ static void usage(void)
 	note(
 		"usage: communication --supervisor-fd 3 --control-fd 4 "
 		"[--map-fd 5] --listen-fd 6 --port PORT --database NAME "
-		"--catalog-id ID --config PATH "
+		"--catalog-id ID --config PATH [--cnf PATH] "
 		"[--bus-read-fd N --bus-write-fd N]\n");
 }
 
@@ -646,7 +646,7 @@ static MYSQL *open_db(void)
 	db = mysql_init(NULL);
 	if (db == NULL)
 		return NULL;
-	mysql_options(db, MYSQL_READ_DEFAULT_FILE, COMM_CNF);
+	mysql_options(db, MYSQL_READ_DEFAULT_FILE, comm_cnf);
 	mysql_options(db, MYSQL_READ_DEFAULT_GROUP, "client");
 	mysql_options(db, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
 	if (mysql_real_connect(db, NULL, NULL, NULL, game_database, 0, NULL, 0) == NULL) {
@@ -5423,6 +5423,8 @@ int main(int argc, char **argv)
 			catalog_text = argv[++i];
 		} else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
 			config_path = argv[++i];
+		} else if (strcmp(argv[i], "--cnf") == 0 && i + 1 < argc) {
+			comm_cnf = argv[++i];
 		} else if (strcmp(argv[i], "--bus-read-fd") == 0 && i + 1 < argc) {
 			bus_read = need_fd(argv[++i]);
 		} else if (strcmp(argv[i], "--bus-write-fd") == 0 && i + 1 < argc) {
