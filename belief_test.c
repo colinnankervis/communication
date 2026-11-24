@@ -119,13 +119,13 @@ static void test_merge_and_file(void)
 				    10) == 0,
 		       "same name");
 	}
-	expect(belief_set_file(map, 0, "Ada", "world.str", 1) == 0, "player path");
+	expect(belief_set_file(map, 0, "Ada", NULL, "world.str", 1) == 0, "player path");
 	path = belief_path(map);
 	expect(path != NULL && strstr(path, "/players/Ada/world.str") != NULL, "player file");
 	expect(belief_open(map) == 0, "create missing");
 	expect(access(path, F_OK) == 0, "file exists");
 	again = belief_new(20, 20, 7);
-	expect(belief_set_file(again, 0, "Ada", "world.str", 1) == 0, "reload path");
+	expect(belief_set_file(again, 0, "Ada", NULL, "world.str", 1) == 0, "reload path");
 	expect(belief_open(again) == 0, "reload");
 	expect(at(again, 1, 1)->terrain_id == at(map, 1, 1)->terrain_id, "reloaded terrain");
 	expect(belief_object_count(again) == 1 && belief_objects(again)[0].object_id == 12,
@@ -206,19 +206,57 @@ static void test_frames(void)
 static void test_agent_path(void)
 {
 	struct belief_map *map;
+	struct belief_map *second;
+	struct belief_map *typed;
+	struct belief_map *bad;
 	char dir[] = "/tmp/belief-agent-XXXXXX";
 	char saved[PATH_MAX];
 	const char *path;
+	const char *other;
 
 	expect(mkdtemp(dir) != NULL, "agent temp");
 	expect(getcwd(saved, sizeof saved) != NULL, "agent getcwd");
 	expect(chdir(dir) == 0, "agent chdir");
 	map = belief_new(2, 2, 1);
-	expect(belief_set_file(map, 1, "Scout", "root.str", 0) == 0, "agent path set");
+	expect(belief_set_file(map, 1, "Scout", "harvest-1", "root.str", 0) == 0, "agent path set");
 	path = belief_path(map);
-	expect(path != NULL && strstr(path, "/agents/Scout/root.str") != NULL, "agent file");
+	expect(path != NULL && strstr(path, "/agents/Scout/harvest-1/root.str") != NULL,
+	       "agent file");
 	expect(belief_open(map) == 0, "ram open");
 	expect(access(path, F_OK) != 0, "flush off writes nothing");
+	belief_free(map);
+	typed = belief_new(2, 2, 1);
+	expect(belief_set_file(typed, 1, "Scout", "tree-cutter-12", "root.str", 0) == 0,
+	       "hyphen in caste type");
+	path = belief_path(typed);
+	expect(path != NULL && strstr(path, "/agents/Scout/tree-cutter-12/root.str") != NULL,
+	       "typed caste file");
+	belief_free(typed);
+	map = belief_new(2, 2, 1);
+	expect(belief_set_file(map, 1, "Scout", "harvest-1", "root.str", 1) == 0, "first caste");
+	path = belief_path(map);
+	expect(belief_open(map) == 0, "create first");
+	expect(path != NULL && access(path, F_OK) == 0, "first file exists");
+	second = belief_new(2, 2, 1);
+	expect(belief_set_file(second, 1, "Scout", "harvest-2", "root.str", 1) == 0, "second caste");
+	other = belief_path(second);
+	expect(other != NULL && strstr(other, "/agents/Scout/harvest-2/root.str") != NULL,
+	       "second file");
+	expect(path != NULL && other != NULL && strcmp(path, other) != 0, "distinct paths");
+	expect(belief_open(second) == 0, "create second");
+	expect(access(other, F_OK) == 0, "second file exists");
+	bad = belief_new(2, 2, 1);
+	expect(belief_set_file(bad, 1, "Scout", "harvest", "root.str", 1) != 0,
+	       "caste needs an ordinal");
+	expect(belief_path(bad) == NULL, "bare caste stores no path");
+	expect(belief_set_file(bad, 1, "Scout", "harvest-01", "root.str", 1) != 0,
+	       "no leading zero");
+	expect(belief_path(bad) == NULL, "leading zero stores no path");
+	expect(belief_set_file(bad, 1, "Scout", "harvest/1", "root.str", 1) != 0, "caste slash");
+	expect(belief_path(bad) == NULL, "slash stores no path");
+	expect(belief_set_file(bad, 1, "Scout", NULL, "root.str", 1) != 0, "agent caste required");
+	belief_free(bad);
+	belief_free(second);
 	belief_free(map);
 	expect(chdir(saved) == 0, "agent restore");
 }

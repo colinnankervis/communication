@@ -15,9 +15,9 @@ Flag set and ruleset6: the map matches the published world. Every cell starts at
 The file, when `flush=on` and the directory name can be a path, is
 
 - `<cwd>/players/<core.users.username>/<basename>`
-- `<cwd>/agents/<agent_profile.agent_name>/<basename>`
+- `<cwd>/agents/<agent_profile.agent_name>/<caste.display_name>/<basename>`
 
-The parent sets cwd to `<game>/comm`. `<basename>` is the last path component of `root_store_location`. That value already includes `.str` when the sample config does, so this process does not append a suffix. A player directory is `core.users.username` on every login, including when `player_profile.display_name` is set. HELLO still sends that display name. This process does not follow a display-name change. The agent directory is `agent_profile.agent_name`. Two caste logins of one agent share that agent's file. A name that cannot be a path, a missing username, `flush=off`, a missing `flush` key, or a missing `root_store_location` stays in RAM. The value `objects` is not a write mode.
+The parent sets cwd to `<game>/comm`. `<basename>` is the last path component of `root_store_location`. That value already includes `.str` when the sample config does, so this process does not append a suffix. A player directory is `core.users.username` on every login, including when `player_profile.display_name` is set. HELLO still sends that display name. This process does not follow a display-name change. The agent directory is `agent_profile.agent_name`. The caste directory is `caste.display_name`, stored as `CONCAT(caste_type, '-', ordinal)`, for example `harvest-1`. Each instantiated caste has its own file. A memory load, `caste_id` 0, stays in RAM. A name that cannot be a path, a missing username, `flush=off`, a missing `flush` key, or a missing `root_store_location` stays in RAM. The value `objects` is not a write mode.
 
 A missing file is created empty (temp, fsync, rename). A short or bad file is replaced with the empty image. A write error is logged and the session keeps the RAM image and the 9×9 path.
 
