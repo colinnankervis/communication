@@ -215,8 +215,49 @@ static int name_ok(const char *text)
 	return 1;
 }
 
+/* caste.display_name is CONCAT(caste_type, '-', ordinal).
+ * caste_type is 1..32 of letter, digit, underscore, and hyphen.
+ * The ordinal is an unsigned integer of at least 1, with no leading zero.
+ * CONCAT of that integer is at most 10 digits.
+ */
+static int caste_ok(const char *text)
+{
+	size_t n;
+	size_t i;
+	size_t hyphen = 0;
+	size_t suffix;
+	unsigned char c;
+
+	if (!component_ok(text, 64))
+		return 0;
+	n = strlen(text);
+	c = (unsigned char)text[0];
+	if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')))
+		return 0;
+	for (i = 0; i < n; i++) {
+		c = (unsigned char)text[i];
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		    (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			if (c == '-')
+				hyphen = i;
+			continue;
+		}
+		return 0;
+	}
+	if (hyphen == 0 || hyphen > 32 || hyphen + 1 >= n)
+		return 0;
+	suffix = n - (hyphen + 1);
+	if (suffix == 0 || suffix > 10 || text[hyphen + 1] == '0')
+		return 0;
+	for (i = hyphen + 1; i < n; i++) {
+		if (text[i] < '0' || text[i] > '9')
+			return 0;
+	}
+	return 1;
+}
+
 int belief_set_file(struct belief_map *map, int agent, const char *name,
-		    const char *basename, int flush)
+		    const char *caste, const char *basename, int flush)
 {
 	char cwd[PATH_MAX];
 	char dir[PATH_MAX];
@@ -224,30 +265,47 @@ int belief_set_file(struct belief_map *map, int agent, const char *name,
 
 	if (map == NULL || !name_ok(name) || !component_ok(basename, 200))
 		return -1;
+	if (agent && !caste_ok(caste))
+		return -1;
 	if (getcwd(cwd, sizeof cwd) == NULL)
 		return -1;
-	n = snprintf(dir, sizeof dir, "%s/%s/%s", cwd, agent ? "agents" : "players", name);
-	if (n < 0 || (size_t)n >= sizeof dir)
+	if (agent)
+		n = snprintf(map->path, sizeof map->path, "%s/agents/%s/%s/%s",
+			     cwd, name, caste, basename);
+	else
+		n = snprintf(map->path, sizeof map->path, "%s/players/%s/%s",
+			     cwd, name, basename);
+	if (n < 0 || (size_t)n >= sizeof map->path) {
+		map->path[0] = '\0';
 		return -1;
-	n = snprintf(map->path, sizeof map->path, "%s/%s", dir, basename);
-	if (n < 0 || (size_t)n >= sizeof map->path)
-		return -1;
-	map->flush = flush ? 1 : 0;
-	if (!map->flush)
+	}
+	map->flush = 0;
+	if (!flush)
 		return 0;
 	if (mkdir(cwd, 0755) != 0 && errno != EEXIST)
-		return -1;
+		goto fail;
 	n = snprintf(dir, sizeof dir, "%s/%s", cwd, agent ? "agents" : "players");
 	if (n < 0 || (size_t)n >= sizeof dir)
-		return -1;
+		goto fail;
 	if (mkdir(dir, 0755) != 0 && errno != EEXIST)
-		return -1;
+		goto fail;
 	n = snprintf(dir, sizeof dir, "%s/%s/%s", cwd, agent ? "agents" : "players", name);
 	if (n < 0 || (size_t)n >= sizeof dir)
-		return -1;
+		goto fail;
 	if (mkdir(dir, 0755) != 0 && errno != EEXIST)
-		return -1;
+		goto fail;
+	if (agent) {
+		n = snprintf(dir, sizeof dir, "%s/agents/%s/%s", cwd, name, caste);
+		if (n < 0 || (size_t)n >= sizeof dir)
+			goto fail;
+		if (mkdir(dir, 0755) != 0 && errno != EEXIST)
+			goto fail;
+	}
+	map->flush = 1;
 	return 0;
+fail:
+	map->path[0] = '\0';
+	return -1;
 }
 
 static int write_full(int fd, const void *buf, size_t n)

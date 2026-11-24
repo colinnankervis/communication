@@ -42,12 +42,16 @@ uint64_t belief_sim_tick(const struct belief_map *map);
 const uint8_t *belief_object_name(const struct belief_map *map, uint32_t index, uint16_t *len);
 const char *belief_path(const struct belief_map *map);
 
-/* Remember cwd/players|agents/<name>/<basename>. flush 0 does not
- * create the directory. The basename is one path component.
- * 0 stored the path. -1 the name or the basename is unusable.
+/* Remember the belief file. A player path is
+ * cwd/players/<name>/<basename>. An agent path is
+ * cwd/agents/<name>/<caste>/<basename>. caste is NULL for a player.
+ * The caste name is caste.display_name, for example harvest-1.
+ * flush 0 does not create the directory. The basename is one path
+ * component. 0 stored the path. -1 the name, the caste, or the
+ * basename is unusable.
  */
 int belief_set_file(struct belief_map *map, int agent, const char *name,
-		    const char *basename, int flush);
+		    const char *caste, const char *basename, int flush);
 
 /* flush 0 returns 0 and does not touch the disk. flush 1 loads an
  * existing file. A missing file is written empty. A short or bad

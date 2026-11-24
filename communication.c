@@ -232,6 +232,10 @@ struct job_result {
 	uint8_t spawn_len;
 	uint8_t roster_n;
 	char display_name[PROTO_USERNAME_MAX + 1u];
+	/* caste.display_name for JOB_CASTE. Empty for every other job.
+	 * Not the HELLO name. The column is VARCHAR(64).
+	 */
+	char caste_name[65];
 	/* Player belief directory. core.users.username, not the display name. */
 	char store_name[PROTO_USERNAME_MAX + 1u];
 	char spawn[64];
@@ -1460,26 +1464,34 @@ static const char *disconnect_kind(int reason)
 }
 
 /* 0 the caste belongs to this agent and a worker slot holds it.
+ * On that success, caste_name receives caste.display_name when the
+ * value fits in the buffer. An empty name still accepts the row.
  * 1 no such row. -1 a database error. The caller closes the socket
  * and does not delete the caste row.
  */
-static int match_caste(MYSQL *db, uint64_t agent_id, uint32_t caste_id)
+static int match_caste(MYSQL *db, uint64_t agent_id, uint32_t caste_id,
+		       char *caste_name, size_t caste_cap)
 {
 	MYSQL_STMT *st;
 	char sql[512];
 	MYSQL_BIND in[2];
-	MYSQL_BIND out;
+	MYSQL_BIND out[2];
 	uint64_t caste;
 	uint64_t agent;
 	uint64_t got = 0;
+	char name[65];
+	unsigned long name_len = 0;
 	char got_null = 0;
+	char name_null = 0;
 	int fetch;
 	int n;
 
+	if (caste_name != NULL && caste_cap > 0)
+		caste_name[0] = '\0';
 	caste = caste_id;
 	agent = agent_id;
 	n = snprintf(sql, sizeof sql,
-		"SELECT c.agent_id FROM `%s`.caste c "
+		"SELECT c.agent_id, c.display_name FROM `%s`.caste c "
 		"WHERE c.id = ? AND c.agent_id = ? AND EXISTS ("
 		"SELECT 1 FROM `%s`.worker_slot w "
 		"WHERE w.caste_id = c.id AND w.script IS NOT NULL)",
@@ -1501,12 +1513,18 @@ static int match_caste(MYSQL *db, uint64_t agent_id, uint32_t caste_id)
 	in[1].buffer_type = MYSQL_TYPE_LONGLONG;
 	in[1].buffer = &agent;
 	in[1].is_unsigned = 1;
-	memset(&out, 0, sizeof out);
-	out.buffer_type = MYSQL_TYPE_LONGLONG;
-	out.buffer = &got;
-	out.is_unsigned = 1;
-	out.is_null = &got_null;
-	if (mysql_stmt_bind_param(st, in) != 0 || mysql_stmt_bind_result(st, &out) != 0 ||
+	memset(out, 0, sizeof out);
+	memset(name, 0, sizeof name);
+	out[0].buffer_type = MYSQL_TYPE_LONGLONG;
+	out[0].buffer = &got;
+	out[0].is_unsigned = 1;
+	out[0].is_null = &got_null;
+	out[1].buffer_type = MYSQL_TYPE_STRING;
+	out[1].buffer = name;
+	out[1].buffer_length = sizeof name;
+	out[1].length = &name_len;
+	out[1].is_null = &name_null;
+	if (mysql_stmt_bind_param(st, in) != 0 || mysql_stmt_bind_result(st, out) != 0 ||
 	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
 		note("caste: errno %d\n", mysql_stmt_errno(st));
 		mysql_stmt_close(st);
@@ -1521,8 +1539,14 @@ static int match_caste(MYSQL *db, uint64_t agent_id, uint32_t caste_id)
 	mysql_stmt_close(st);
 	if (fetch == MYSQL_NO_DATA || got_null || got != agent_id)
 		return 1;
-	if (fetch != 0)
+	if (fetch != 0 && fetch != MYSQL_DATA_TRUNCATED)
 		return -1;
+	if (fetch == 0 && !name_null && name_len > 0 && name_len <= 64 &&
+	    memchr(name, '\0', name_len) == NULL &&
+	    caste_name != NULL && caste_cap > name_len) {
+		memcpy(caste_name, name, name_len);
+		caste_name[name_len] = '\0';
+	}
 	return 0;
 }
 
@@ -1572,7 +1596,8 @@ static int run_job(MYSQL **db, int kind, const char *hash, uint64_t user, int re
 		return 0;
 	}
 	if (kind == JOB_CASTE) {
-		int rc = match_caste(*db, user, (uint32_t)reason);
+		int rc = match_caste(*db, user, (uint32_t)reason,
+				     result->caste_name, sizeof result->caste_name);
 
 		if (rc == 0)
 			result->accept = 1;
@@ -2126,7 +2151,8 @@ static int finish_registration(int slot, uint32_t caste_id, uint64_t account);
 /* After HELLO, before the first observation. Agents only.
  * caste_id 0 skips SQL. A failure does not delete the caste row.
  */
-static int read_registration(int fd, int slot, uint64_t account)
+static int read_registration(int fd, int slot, uint64_t account,
+			     char *caste_name, size_t caste_cap)
 {
 	struct proto_frame frame;
 	struct proto_view_caste body;
@@ -2157,10 +2183,13 @@ static int read_registration(int fd, int slot, uint64_t account)
 	}
 	if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zero, sizeof zero) != 0)
 		return -1;
+	if (caste_name != NULL && caste_cap > 0)
+		caste_name[0] = '\0';
 	caste_id = body.caste_id;
 	if (caste_id != 0) {
 		struct job_result checked;
 		uint64_t agent_id;
+		size_t name_n;
 
 		if (caste_id > (uint32_t)INT32_MAX || account < PROTO_AGENT_ACTOR_BASE)
 			return -1;
@@ -2169,6 +2198,12 @@ static int read_registration(int fd, int slot, uint64_t account)
 		submit_job(JOB_CASTE, NULL, agent_id, (int)caste_id, &checked);
 		if (!checked.accept)
 			return -1;
+		name_n = strnlen(checked.caste_name, sizeof checked.caste_name);
+		if (caste_name != NULL && name_n > 0 &&
+		    name_n < sizeof checked.caste_name && name_n < caste_cap) {
+			memcpy(caste_name, checked.caste_name, name_n);
+			caste_name[name_n] = '\0';
+		}
 	}
 	return finish_registration(slot, caste_id, account);
 }
@@ -4829,23 +4864,44 @@ static struct belief_map *open_belief(const struct job_result *result)
 	if (map == NULL)
 		return NULL;
 	belief_set_note(belief_line);
-	{
-		const char *file_name = result->display_name;
-		uint8_t file_len = result->name_len;
-
-		/* Players are named by the account. Agents keep the profile name. */
-		if (!result->agent) {
-			file_name = result->store_name;
-			file_len = result->store_len;
-		}
-		if (belief_flush_on && file_len > 0 && belief_store[0] != '\0') {
-			if (belief_set_file(map, result->agent, file_name, belief_store, 1) != 0 ||
+	/* The caste frame has not arrived. An agent file is bound after
+	 * registration. A player file is the account name.
+	 */
+	if (!result->agent) {
+		if (belief_flush_on && result->store_len > 0 && belief_store[0] != '\0') {
+			if (belief_set_file(map, 0, result->store_name, NULL, belief_store, 1) != 0 ||
 			    belief_open(map) != 0)
 				note("belief map file was not opened\n");
 		} else if (belief_flush_on)
 			note("belief map stays in memory\n");
 	}
 	return map;
+}
+
+/* After registration, before the first observation. caste_id 0 stays
+ * in RAM. A failed bind keeps the RAM map and leaves the login open.
+ */
+static void bind_agent_belief(struct belief_map *belief, int slot,
+			      const struct job_result *result, const char *caste_name)
+{
+	uint32_t caste_id = 0;
+
+	if (belief == NULL || result == NULL || !result->agent || !belief_flush_on)
+		return;
+	pthread_mutex_lock(&conn_mu);
+	if (slot >= 0 && (uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP && conns[slot].on)
+		caste_id = conns[slot].caste_id;
+	pthread_mutex_unlock(&conn_mu);
+	if (caste_id == 0)
+		return;
+	if (result->name_len == 0 || belief_store[0] == '\0') {
+		note("belief map stays in memory\n");
+		return;
+	}
+	if (caste_name == NULL || caste_name[0] == '\0' ||
+	    belief_set_file(belief, 1, result->display_name, caste_name, belief_store, 1) != 0 ||
+	    belief_open(belief) != 0)
+		note("belief map file was not opened\n");
 }
 
 struct team_push {
@@ -4996,10 +5052,17 @@ static void handle_client(int fd)
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
-		if (result.agent && read_registration(fd, slot, result.account_id) != 0) {
-			note_refused(fd, "caste", result.account_id);
-			note_disc(slot, COMM_DISC_ERROR);
-			goto out;
+		if (result.agent) {
+			char caste_name[65];
+
+			caste_name[0] = '\0';
+			if (read_registration(fd, slot, result.account_id,
+					      caste_name, sizeof caste_name) != 0) {
+				note_refused(fd, "caste", result.account_id);
+				note_disc(slot, COMM_DISC_ERROR);
+				goto out;
+			}
+			bind_agent_belief(belief, slot, &result, caste_name);
 		}
 		if (belief != NULL && send_account(fd) != 0) {
 			note_disc(slot, COMM_DISC_ERROR);
@@ -5099,10 +5162,17 @@ static void handle_client(int fd)
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
-		if (result.agent && read_registration(fd, slot, result.account_id) != 0) {
-			note_refused(fd, "caste", result.account_id);
-			note_disc(slot, COMM_DISC_ERROR);
-			goto out;
+		if (result.agent) {
+			char caste_name[65];
+
+			caste_name[0] = '\0';
+			if (read_registration(fd, slot, result.account_id,
+					      caste_name, sizeof caste_name) != 0) {
+				note_refused(fd, "caste", result.account_id);
+				note_disc(slot, COMM_DISC_ERROR);
+				goto out;
+			}
+			bind_agent_belief(belief, slot, &result, caste_name);
 		}
 		if (belief != NULL && send_account(fd) != 0) {
 			note_disc(slot, COMM_DISC_ERROR);
