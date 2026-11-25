@@ -8,7 +8,9 @@
  * One agent key may hold many connections, one per loaded caste.
  * MySQL is read on the logging thread. This
  * process hashes the 32 raw key bytes either way. The logging
- * thread matches the hash and writes the communication log. That
+ * thread matches the hash and writes the communication log. The
+ * row stores the peer address when the peer can be named. A denial
+ * stores the cause already printed on stderr. That
  * thread is the only one that holds the database connection. A
  * live session that has a team is checked about once a second.
  * A missing membership row shuts that socket down. On
@@ -265,6 +267,8 @@ static int job_ready;
 static int job_kind;
 static int job_reason;
 static char job_hash[65];
+static char job_ip[46];
+static char job_cause[32];
 static uint64_t job_user;
 static struct job_result job_result;
 static pthread_mutex_t conn_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -679,19 +683,30 @@ static int db_live(MYSQL **db)
 	return *db == NULL ? -1 : 0;
 }
 
-static int log_event(MYSQL *db, const char *kind, int with_user, uint64_t user_id, int with_agent, uint64_t agent_id)
+/* ip and cause are optional. An empty string is stored as NULL.
+ * cause is one of the communication_log_reason literals.
+ */
+static int log_event(MYSQL *db, const char *kind, int with_user, uint64_t user_id, int with_agent, uint64_t agent_id, const char *ip, const char *cause)
 {
 	MYSQL_STMT *st;
 	char sql[256];
 	int n;
 	unsigned long kind_len;
+	unsigned long ip_len;
+	unsigned long cause_len;
 	char user_null;
 	char agent_null;
-	MYSQL_BIND binds[3];
+	char ip_null;
+	char cause_null;
+	MYSQL_BIND binds[5];
 
+	if (ip != NULL && ip[0] == '\0')
+		ip = NULL;
+	if (cause != NULL && cause[0] == '\0')
+		cause = NULL;
 	n = snprintf(sql, sizeof sql,
 		"INSERT INTO `%s`.communication_log "
-		"(event_kind, user_id, agent_id) VALUES (?, ?, ?)",
+		"(event_kind, user_id, agent_id, ip, reason) VALUES (?, ?, ?, ?, ?)",
 		game_database);
 	if (n < 0 || (size_t)n >= sizeof sql)
 		return -1;
@@ -704,8 +719,12 @@ static int log_event(MYSQL *db, const char *kind, int with_user, uint64_t user_i
 		return -1;
 	}
 	kind_len = (unsigned long)strlen(kind);
+	ip_len = ip == NULL ? 0 : (unsigned long)strlen(ip);
+	cause_len = cause == NULL ? 0 : (unsigned long)strlen(cause);
 	user_null = with_user ? 0 : 1;
 	agent_null = with_agent ? 0 : 1;
+	ip_null = ip == NULL;
+	cause_null = cause == NULL;
 	memset(binds, 0, sizeof binds);
 	binds[0].buffer_type = MYSQL_TYPE_STRING;
 	binds[0].buffer = (void *)kind;
@@ -719,6 +738,16 @@ static int log_event(MYSQL *db, const char *kind, int with_user, uint64_t user_i
 	binds[2].buffer = &agent_id;
 	binds[2].is_unsigned = 1;
 	binds[2].is_null = &agent_null;
+	binds[3].buffer_type = MYSQL_TYPE_STRING;
+	binds[3].buffer = (void *)(ip == NULL ? "" : ip);
+	binds[3].buffer_length = ip_len;
+	binds[3].length = &ip_len;
+	binds[3].is_null = &ip_null;
+	binds[4].buffer_type = MYSQL_TYPE_STRING;
+	binds[4].buffer = (void *)(cause == NULL ? "" : cause);
+	binds[4].buffer_length = cause_len;
+	binds[4].length = &cause_len;
+	binds[4].is_null = &cause_null;
 	if (mysql_stmt_bind_param(st, binds) != 0 || mysql_stmt_execute(st) != 0) {
 		note("log: errno %d\n", mysql_stmt_errno(st));
 		mysql_stmt_close(st);
@@ -1097,7 +1126,7 @@ static int load_team(MYSQL *db, uint8_t login_type, uint64_t login_id, uint32_t 
 	return 0;
 }
 
-static int match_key(MYSQL *db, const char *hash, struct job_result *result)
+static int match_key(MYSQL *db, const char *hash, struct job_result *result, const char *ip)
 {
 	MYSQL_STMT *st;
 	MYSQL_BIND in;
@@ -1173,19 +1202,19 @@ static int match_key(MYSQL *db, const char *hash, struct job_result *result)
 	mysql_stmt_close(st);
 	if (fetch != 0 || user_null || hash_null || user_id == 0 ||
 	    !hash_matches(hash_null ? NULL : stored, hash_null ? 0 : stored_len, hash)) {
-		log_event(db, "denial", 0, 0, 0, 0);
+		log_event(db, "denial", 0, 0, 0, 0, ip, "unknown key");
 		result->reason = "unknown key";
 		return 0;
 	}
 	if (non_null || non_expiring != 0) {
-		log_event(db, "denial", 0, 0, 0, 0);
+		log_event(db, "denial", 1, user_id, 0, 0, ip, "non-expiring");
 		result->account_id = user_id;
 		result->reason = "non-expiring";
 		return 0;
 	}
 	now = time(NULL);
 	if (exp_null || now < 0 || expires <= (uint64_t)now) {
-		log_event(db, "denial", 0, 0, 0, 0);
+		log_event(db, "denial", 1, user_id, 0, 0, ip, "expired");
 		result->account_id = user_id;
 		result->reason = "expired";
 		return 0;
@@ -1194,7 +1223,8 @@ static int match_key(MYSQL *db, const char *hash, struct job_result *result)
 		int role = role_kind(db, user_id, &kind);
 
 		if (role != 0) {
-			log_event(db, "denial", 0, 0, 0, 0);
+			log_event(db, "denial", 1, user_id, 0, 0, ip,
+				role < 0 ? "database down" : "not a member");
 			result->account_id = user_id;
 			result->reason = role < 0 ? "database down" : "not a member";
 			return 0;
@@ -1214,6 +1244,7 @@ static int match_key(MYSQL *db, const char *hash, struct job_result *result)
 		int team = load_team(db, 1, user_id, &team_id);
 
 		if (team == -2) {
+			log_event(db, "denial", 1, user_id, 0, 0, ip, "team membership");
 			result->reason = "team membership";
 			return 0;
 		}
@@ -1223,7 +1254,7 @@ static int match_key(MYSQL *db, const char *hash, struct job_result *result)
 		}
 		result->team_id = team_id;
 	}
-	if (log_event(db, "connection", 1, user_id, 0, 0) != 0) {
+	if (log_event(db, "connection", 1, user_id, 0, 0, ip, NULL) != 0) {
 		result->reason = "database down";
 		return -1;
 	}
@@ -1250,7 +1281,7 @@ static int match_key(MYSQL *db, const char *hash, struct job_result *result)
 /* Agent keys do not expire. The wire account id is shifted so it
  * cannot collide with a player user id. The log stores the table id.
  */
-static int match_agent(MYSQL *db, const char *hash, struct job_result *result)
+static int match_agent(MYSQL *db, const char *hash, struct job_result *result, const char *ip)
 {
 	MYSQL_STMT *st;
 	MYSQL_BIND in;
@@ -1322,13 +1353,13 @@ static int match_agent(MYSQL *db, const char *hash, struct job_result *result)
 	if (fetch != 0 || id_null || hash_null || agent_id == 0 ||
 	    !hash_matches(hash_null ? NULL : stored, hash_null ? 0 : stored_len, hash)) {
 		explicit_bzero(stored, sizeof stored);
-		log_event(db, "denial", 0, 0, 0, 0);
+		log_event(db, "denial", 0, 0, 0, 0, ip, "unknown key");
 		result->reason = "unknown key";
 		return 0;
 	}
 	explicit_bzero(stored, sizeof stored);
 	if (agent_id >= PROTO_AGENT_ACTOR_BASE) {
-		log_event(db, "denial", 0, 0, 1, agent_id);
+		log_event(db, "denial", 0, 0, 1, agent_id, ip, "agent id");
 		result->reason = "agent id";
 		return 0;
 	}
@@ -1356,6 +1387,7 @@ static int match_agent(MYSQL *db, const char *hash, struct job_result *result)
 		int team = load_team(db, 2, agent_id, &team_id);
 
 		if (team == -2) {
+			log_event(db, "denial", 0, 0, 1, agent_id, ip, "team membership");
 			result->reason = "team membership";
 			return 0;
 		}
@@ -1365,7 +1397,7 @@ static int match_agent(MYSQL *db, const char *hash, struct job_result *result)
 		}
 		result->team_id = team_id;
 	}
-	if (log_event(db, "connection", 0, 0, 1, agent_id) != 0) {
+	if (log_event(db, "connection", 0, 0, 1, agent_id, ip, NULL) != 0) {
 		result->reason = "database down";
 		return -1;
 	}
@@ -1551,7 +1583,7 @@ static int match_caste(MYSQL *db, uint64_t agent_id, uint32_t caste_id,
 }
 
 static int run_job(MYSQL **db, int kind, const char *hash, uint64_t user, int reason,
-		   struct job_result *result)
+		   const char *ip, const char *cause, struct job_result *result)
 {
 	memset(result, 0, sizeof *result);
 	if (db_live(db) != 0) {
@@ -1564,7 +1596,7 @@ static int run_job(MYSQL **db, int kind, const char *hash, uint64_t user, int re
 		return 0;
 	}
 	if (kind == JOB_DENIAL) {
-		log_event(*db, "denial", 0, 0, 0, 0);
+		log_event(*db, "denial", 0, 0, 0, 0, ip, cause);
 		return 0;
 	}
 	if (kind == JOB_DISC || kind == JOB_DISC_KEEP) {
@@ -1580,10 +1612,10 @@ static int run_job(MYSQL **db, int kind, const char *hash, uint64_t user, int re
 		else
 			event = disconnect_kind(reason);
 		if (agent) {
-			if (log_event(*db, event, 0, 0, 1, agent_id) != 0)
+			if (log_event(*db, event, 0, 0, 1, agent_id, ip, cause) != 0)
 				note("disconnection was not logged\n");
 		} else {
-			if (log_event(*db, event, 1, user, 0, 0) != 0)
+			if (log_event(*db, event, 1, user, 0, 0, ip, cause) != 0)
 				note("disconnection was not logged\n");
 			if (kind == JOB_DISC && delete_active(*db, user) != 0)
 				note("active_player row was not deleted\n");
@@ -1608,15 +1640,26 @@ static int run_job(MYSQL **db, int kind, const char *hash, uint64_t user, int re
 		return 0;
 	}
 	if (reason == PROTO_LOGIN_AGENT) {
-		if (match_agent(*db, hash, result) != 0) {
-			log_event(*db, "denial", 0, 0, 0, 0);
+		if (match_agent(*db, hash, result, ip) != 0) {
+			const char *why = result->reason != NULL ? result->reason : "database down";
+			int with_agent = 0;
+			uint64_t agent_id = 0;
+
+			if (result->account_id >= PROTO_AGENT_ACTOR_BASE) {
+				with_agent = 1;
+				agent_id = result->account_id - PROTO_AGENT_ACTOR_BASE;
+			}
+			log_event(*db, "denial", 0, 0, with_agent, agent_id, ip, why);
 			if (result->reason == NULL)
 				result->reason = "database down";
 		}
 		return 0;
 	}
-	if (match_key(*db, hash, result) != 0) {
-		log_event(*db, "denial", 0, 0, 0, 0);
+	if (match_key(*db, hash, result, ip) != 0) {
+		const char *why = result->reason != NULL ? result->reason : "database down";
+		int with_user = result->account_id != 0;
+
+		log_event(*db, "denial", with_user, result->account_id, 0, 0, ip, why);
 		if (result->reason == NULL)
 			result->reason = "database down";
 		return 0;
@@ -1933,6 +1976,8 @@ static void *logging_thread(void *unused)
 		int kind;
 		int reason;
 		char hash[65];
+		char ip[46];
+		char cause[32];
 		uint64_t user;
 		struct job_result result;
 
@@ -1975,11 +2020,15 @@ static void *logging_thread(void *unused)
 		kind = job_kind;
 		reason = job_reason;
 		memcpy(hash, job_hash, sizeof hash);
+		memcpy(ip, job_ip, sizeof ip);
+		memcpy(cause, job_cause, sizeof cause);
 		user = job_user;
 		job_posted = 0;
 		pthread_mutex_unlock(&job_mu);
 
-		run_job(&db, kind, hash, user, reason, &result);
+		run_job(&db, kind, hash, user, reason,
+			ip[0] != '\0' ? ip : NULL,
+			cause[0] != '\0' ? cause : NULL, &result);
 
 		pthread_mutex_lock(&job_mu);
 		job_result = result;
@@ -1989,8 +2038,23 @@ static void *logging_thread(void *unused)
 	}
 }
 
+static void copy_job_text(char *dst, size_t n, const char *src)
+{
+	size_t i;
+
+	if (n == 0)
+		return;
+	if (src == NULL) {
+		dst[0] = '\0';
+		return;
+	}
+	for (i = 0; i + 1 < n && src[i] != '\0'; i++)
+		dst[i] = src[i];
+	dst[i] = '\0';
+}
+
 static int submit_job(int kind, const char *hash, uint64_t user, int reason,
-		      struct job_result *result)
+		      const char *ip, const char *cause, struct job_result *result)
 {
 	pthread_mutex_lock(&job_mu);
 	while (job_posted || job_ready)
@@ -2000,6 +2064,8 @@ static int submit_job(int kind, const char *hash, uint64_t user, int reason,
 	memset(job_hash, 0, sizeof job_hash);
 	if (hash != NULL)
 		memcpy(job_hash, hash, 65);
+	copy_job_text(job_ip, sizeof job_ip, ip);
+	copy_job_text(job_cause, sizeof job_cause, cause);
 	job_user = user;
 	job_ready = 0;
 	job_posted = 1;
@@ -2195,7 +2261,7 @@ static int read_registration(int fd, int slot, uint64_t account,
 			return -1;
 		agent_id = account - PROTO_AGENT_ACTOR_BASE;
 		memset(&checked, 0, sizeof checked);
-		submit_job(JOB_CASTE, NULL, agent_id, (int)caste_id, &checked);
+		submit_job(JOB_CASTE, NULL, agent_id, (int)caste_id, NULL, NULL, &checked);
 		if (!checked.accept)
 			return -1;
 		name_n = strnlen(checked.caste_name, sizeof checked.caste_name);
@@ -4791,6 +4857,28 @@ static void peer_text(int fd, char *buf, size_t n)
 	snprintf(buf, n, "%s:%u", host, (unsigned)ntohs(addr.sin_port));
 }
 
+/* Dotted address only. Empty when the peer cannot be named.
+ * peer_text keeps host:port for stderr.
+ */
+static void peer_addr(int fd, char *buf, size_t n)
+{
+	struct sockaddr_in addr;
+	socklen_t len = sizeof addr;
+
+	if (n == 0)
+		return;
+	buf[0] = '\0';
+	if (n < (size_t)INET_ADDRSTRLEN)
+		return;
+	memset(&addr, 0, sizeof addr);
+	if (getpeername(fd, (struct sockaddr *)&addr, &len) != 0)
+		return;
+	if (addr.sin_family != AF_INET)
+		return;
+	if (inet_ntop(AF_INET, &addr.sin_addr, buf, (socklen_t)n) == NULL)
+		buf[0] = '\0';
+}
+
 static const char *read_fail(int rd)
 {
 	if (rd < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT))
@@ -4815,8 +4903,11 @@ static void note_refused(int fd, const char *why, uint64_t account)
 
 static void deny_frame(int fd, const char *why)
 {
+	char ip[46];
+
 	note_refused(fd, why, 0);
-	submit_job(JOB_DENIAL, NULL, 0, 0, NULL);
+	peer_addr(fd, ip, sizeof ip);
+	submit_job(JOB_DENIAL, NULL, 0, 0, ip, why, NULL);
 }
 
 static int send_account(int fd)
@@ -4956,7 +5047,12 @@ static void handle_client(int fd)
 	uint32_t seq = 0;
 	struct belief_map *belief = NULL;
 	struct team_push share;
+	char peer[46];
+	const char *ip;
+	const char *disc_cause = NULL;
 
+	peer_addr(fd, peer, sizeof peer);
+	ip = peer[0] != '\0' ? peer : NULL;
 	tv.tv_sec = 5;
 	tv.tv_usec = 0;
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -4994,7 +5090,7 @@ static void handle_client(int fd)
 	}
 	hash_key(body.key, hash);
 	memset(body.key, 0, sizeof body.key);
-	submit_job(JOB_AUTH, hash, 0, (int)frame.type, &result);
+	submit_job(JOB_AUTH, hash, 0, (int)frame.type, ip, NULL, &result);
 	memset(hash, 0, sizeof hash);
 	if (!result.accept) {
 		note_refused(fd,
@@ -5016,7 +5112,8 @@ static void handle_client(int fd)
 		note_refused(fd, slot == -2 ? "already connected" : "server full",
 			result.account_id);
 		submit_job(JOB_DISC_KEEP, NULL, result.account_id,
-			   slot == -2 ? COMM_DISC_SECOND_LOGIN : COMM_DISC_CLIENT, NULL);
+			   slot == -2 ? COMM_DISC_SECOND_LOGIN : COMM_DISC_CLIENT,
+			   ip, slot == -2 ? NULL : "server full", NULL);
 		return;
 	}
 	belief = open_belief(&result);
@@ -5059,6 +5156,7 @@ static void handle_client(int fd)
 			if (read_registration(fd, slot, result.account_id,
 					      caste_name, sizeof caste_name) != 0) {
 				note_refused(fd, "caste", result.account_id);
+				disc_cause = "caste";
 				note_disc(slot, COMM_DISC_ERROR);
 				goto out;
 			}
@@ -5134,7 +5232,7 @@ static void handle_client(int fd)
 
 				note_activity(slot, durable ? 0 : 1);
 				if (!durable)
-					submit_job(JOB_TOUCH, NULL, result.account_id, 0, NULL);
+					submit_job(JOB_TOUCH, NULL, result.account_id, 0, ip, NULL, NULL);
 				continue;
 			}
 			if (taken == TAKE_CHAT || taken == TAKE_GM || taken == TAKE_MAP ||
@@ -5169,6 +5267,7 @@ static void handle_client(int fd)
 			if (read_registration(fd, slot, result.account_id,
 					      caste_name, sizeof caste_name) != 0) {
 				note_refused(fd, "caste", result.account_id);
+				disc_cause = "caste";
 				note_disc(slot, COMM_DISC_ERROR);
 				goto out;
 			}
@@ -5203,7 +5302,7 @@ out:
 		int reason = slot_reason(slot);
 
 		release_slot(slot);
-		submit_job(JOB_DISC, NULL, result.account_id, reason, NULL);
+		submit_job(JOB_DISC, NULL, result.account_id, reason, ip, disc_cause, NULL);
 	}
 }
 
@@ -5596,6 +5695,12 @@ int main(int argc, char **argv)
 		if (threads_out >= (int)PROTO_CONTROL_REGION_SESSION_CAP) {
 			pthread_mutex_unlock(&conn_mu);
 			note_refused(client, "server full", 0);
+			{
+				char ip[46];
+
+				peer_addr(client, ip, sizeof ip);
+				submit_job(JOB_DENIAL, NULL, 0, 0, ip, "server full", NULL);
+			}
 			close(client);
 			continue;
 		}
