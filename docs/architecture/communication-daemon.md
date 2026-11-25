@@ -116,19 +116,23 @@ not spawn a body. After HELLO the worker sends `PROTO_VIEW_CASTE`
 (type 16, 24 bytes). `caste.id` is not inside `LGN1`.
 The table
 holds `PROTO_CONTROL_REGION_SESSION_CAP` (64) connections. A
-further TCP connection is accepted and closed before the login
-frame is read.
+further TCP connection is accepted, logged as a denial with reason
+`server full`, and closed before the login frame is read. That
+insert waits on the logging thread.
 
 A refused connection is one line on stderr, written before the
 socket is closed. The line names the peer, from getpeername, and
 the check that failed: timeout, short read, bad magic, bad
 version, bad type, bad size, bad reserved, unknown key, expired,
-non-expiring, not a member, agent id, database down, already
-connected, or server full. The account id is included when the
+non-expiring, not a member, team membership, agent id, database
+down, caste, already connected, or server full. The account id is included when the
 key had already matched. An unknown agent key has no account id.
 A bad frame has no account id. A server-full close before
 the login is read has none either. The key and the hash stay off
-the line. A quit, an idle close, an expiry close, and a kick stay
+the line. The log row stores the dotted address in `ip`. A denial
+stores that cause in `reason`. `already connected` stays
+`disconnect_second_login` with `reason` null. The stderr line is
+unchanged. A quit, an idle close, an expiry close, and a kick stay
 in the communication log.
 
 A free slot claims that session index. A player login, with a
@@ -249,8 +253,10 @@ that shutdown the same way it ends when the client closes. A
 player login still checks expiry only when the key is presented.
 The HELLO already sent is not replaced. On failure it logs the
 denial and closes the connection. There is no error body. A
-denial before a match stores no user id, no agent id,
-no key, and no hash. There is no `family_id`.
+denial before a match stores no user id and no agent id.
+A player denial after the key matches stores `user_id`. An agent
+denial after the key matches stores `agent_id`. The row stores
+no key and no hash. There is no `family_id`.
 
 An AI agent worker is a client of this process. It is not a child
 of this process. The plane host is a child of the master, and it
@@ -276,7 +282,11 @@ Log
 ---
 
 The logging thread writes the communication log in the game
-database: connections, denials, and disconnects. A disconnect row
+database: connections, denials, and disconnects. Each row stores
+`ip` when the peer can be named. `reason` is set on a denial, on a
+`disconnection` caused by a full table, and on a `disconnect_error`
+caused by a refused caste. Other disconnect kinds leave `reason`
+null. A disconnect row
 is disconnect_client, disconnect_idle, disconnect_expiry,
 disconnect_error, or disconnect_kick. Kick and destroying a
 player use disconnect_kick. A heartbeat is not a row. That log is not the
@@ -289,7 +299,8 @@ a connection that held a slot, it deletes that user's
 `active_player` row. An agent disconnect does not. A second player login
 that was refused is logged as disconnect_second_login and does
 not delete the row. A connection closed because the server is
-full keeps the older kind disconnection.
+full keeps the older kind disconnection and stores reason
+`server full`.
 SIGTERM, SIGHUP, and SIGINT are how stop and restart end this
 process. The logging thread then deletes every `active_player` row
 and the process exits. It does not delete `agent` rows. There is no `family` table. The same
