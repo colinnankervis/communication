@@ -1,7 +1,9 @@
 /* Communication daemon.
  *
  * The master binds the game port and passes it on --listen-fd.
- * Each accepted socket is one thread, up to the session cap. A
+ * Each accepted socket is one thread. Unfinished logins share 16
+ * handshake slots. A playing client holds one of 64 seats and
+ * releases its handshake slot when that seat is claimed. A
  * client sends one login frame. Type PROTO_LOGIN_KEY matches
  * active_player. Type PROTO_LOGIN_AGENT matches that game's agent
  * table. An agent skips expiry and does not write active_player.
@@ -137,6 +139,10 @@ _Static_assert(sizeof(struct proto_view_say) == 112u, "say record");
 static const char *comm_cnf = "/etc/gamed/communication.cnf";
 #define COMM_IDLE_SEC 600
 #define COMM_WATCH_MS 100
+#define COMM_HANDSHAKE_MAX 16
+#define COMM_HANDSHAKE_PER_ADDR 4
+#define COMM_LOGIN_DEADLINE_SEC 5
+#define COMM_KNOWN_MAX 64
 
 enum {
 	TAKE_CLOSED = 0,
@@ -155,7 +161,8 @@ enum {
 	JOB_DISC = 3,
 	JOB_TOUCH = 4,
 	JOB_DISC_KEEP = 5,
-	JOB_CASTE = 6
+	JOB_CASTE = 6,
+	JOB_HOSTS = 7
 };
 
 /* Why a live socket ended. The idle thread writes IDLE or EXPIRY
@@ -273,7 +280,33 @@ static uint64_t job_user;
 static struct job_result job_result;
 static pthread_mutex_t conn_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct conn_slot conns[PROTO_CONTROL_REGION_SESSION_CAP];
-static int threads_out;
+
+/* Unfinished hellos. A known host counts only toward handshake_out.
+ * A stranger address also takes one shake_addr slot. An address
+ * peer_addr cannot name shares unknown_shakes. Released when a seat
+ * is claimed, or when the thread ends if it never claimed one.
+ * known_hosts is written once, before accept, then only read.
+ */
+struct handshake_ticket {
+	int known;
+	int unnamed;
+	struct in_addr addr;
+};
+
+struct client_arg {
+	int fd;
+	struct handshake_ticket ticket;
+	struct timespec start;
+};
+
+static struct in_addr known_hosts[COMM_KNOWN_MAX];
+static int known_n;
+static struct in_addr shake_addr[COMM_HANDSHAKE_MAX];
+static int shake_count[COMM_HANDSHAKE_MAX];
+static int shake_used[COMM_HANDSHAKE_MAX];
+static int handshake_out;
+static int unknown_shakes;
+static unsigned long long handshake_refused;
 
 static struct proto_control_region *map_region(int fd)
 {
@@ -1582,10 +1615,93 @@ static int match_caste(MYSQL *db, uint64_t agent_id, uint32_t caste_id,
 	return 0;
 }
 
+/* One read, before accept. A failure leaves the set empty, so
+ * every address is a stranger and logins still proceed.
+ */
+static void load_known_hosts(MYSQL **db)
+{
+	static const char sql[] = "SELECT address FROM core.hosts";
+	MYSQL_STMT *st;
+	MYSQL_BIND out;
+	char address[256];
+	unsigned long length;
+	char is_null;
+	int n = 0;
+	int extra = 0;
+	int fetch;
+
+	known_n = 0;
+	if (db_live(db) != 0) {
+		note("host list was not read\n");
+		return;
+	}
+	st = mysql_stmt_init(*db);
+	if (st == NULL) {
+		note("host list was not read\n");
+		return;
+	}
+	if (mysql_stmt_prepare(st, sql, sizeof sql - 1) != 0) {
+		mysql_stmt_close(st);
+		note("host list was not read\n");
+		return;
+	}
+	memset(&out, 0, sizeof out);
+	memset(address, 0, sizeof address);
+	out.buffer_type = MYSQL_TYPE_STRING;
+	out.buffer = address;
+	out.buffer_length = sizeof address;
+	out.length = &length;
+	out.is_null = &is_null;
+	if (mysql_stmt_bind_result(st, &out) != 0 ||
+	    mysql_stmt_execute(st) != 0 ||
+	    mysql_stmt_store_result(st) != 0) {
+		mysql_stmt_close(st);
+		note("host list was not read\n");
+		return;
+	}
+	for (;;) {
+		struct in_addr addr;
+
+		is_null = 0;
+		length = 0;
+		memset(address, 0, sizeof address);
+		fetch = mysql_stmt_fetch(st);
+		if (fetch == MYSQL_NO_DATA)
+			break;
+		if (fetch == 1 ||
+		    (fetch != 0 && fetch != MYSQL_DATA_TRUNCATED)) {
+			mysql_stmt_close(st);
+			known_n = 0;
+			note("host list was not read\n");
+			return;
+		}
+		if (fetch == MYSQL_DATA_TRUNCATED || is_null ||
+		    length == 0 || length >= sizeof address ||
+		    memchr(address, '\0', length) != NULL)
+			continue;
+		address[length] = '\0';
+		if (inet_pton(AF_INET, address, &addr) != 1)
+			continue;
+		if (n >= COMM_KNOWN_MAX) {
+			extra = 1;
+			continue;
+		}
+		known_hosts[n++] = addr;
+	}
+	mysql_stmt_close(st);
+	known_n = n;
+	if (extra)
+		note("host list was truncated\n");
+}
+
 static int run_job(MYSQL **db, int kind, const char *hash, uint64_t user, int reason,
 		   const char *ip, const char *cause, struct job_result *result)
 {
 	memset(result, 0, sizeof *result);
+	if (kind == JOB_HOSTS) {
+		load_known_hosts(db);
+		return 0;
+	}
 	if (db_live(db) != 0) {
 		if (kind == JOB_TOUCH)
 			note("expiry was not refreshed\n");
@@ -3861,9 +3977,12 @@ static void post_envelope(uint32_t session, uint16_t type, const void *raw, uint
 	free(buf);
 }
 
+static void note_refused(int fd, const char *why, uint64_t account);
+
 /* A bad desire or inspect is consumed and the socket stays up.
- * A short read is a dead socket. An oversized frame is discarded
- * and not posted. The wrong direction is not posted.
+ * A short read is a dead socket. A length above COMM_ENVELOPE_MAX
+ * closes the socket and is not drained. A legal length that cannot
+ * be allocated is still drained. The wrong direction is not posted.
  */
 static int take_envelope(int fd, uint32_t session, uint16_t type, uint32_t nbytes)
 {
@@ -3872,9 +3991,14 @@ static int take_envelope(int fd, uint32_t session, uint16_t type, uint32_t nbyte
 	int post = 0;
 
 	if (nbytes > COMM_ENVELOPE_MAX) {
-		if (discard_bytes(fd, nbytes) != 0)
-			return -1;
-		return TAKE_ENVELOPE;
+		uint64_t account = 0;
+
+		pthread_mutex_lock(&conn_mu);
+		if (session < PROTO_CONTROL_REGION_SESSION_CAP && conns[session].on)
+			account = conns[session].user_id;
+		pthread_mutex_unlock(&conn_mu);
+		note_refused(fd, "bad size", account);
+		return -1;
 	}
 	raw = malloc(nbytes == 0 ? 1u : nbytes);
 	if (raw == NULL) {
@@ -5030,7 +5154,184 @@ static int push_team_window(void *ctx, const struct proto_view6_window *win,
 	return 0;
 }
 
-static void handle_client(int fd)
+static int host_known(const struct in_addr *addr)
+{
+	int i;
+
+	for (i = 0; i < known_n; i++) {
+		if (known_hosts[i].s_addr == addr->s_addr)
+			return 1;
+	}
+	return 0;
+}
+
+/* Caller holds conn_mu. */
+static int handshake_refuse(unsigned long long *count)
+{
+	handshake_refused++;
+	if (count != NULL)
+		*count = handshake_refused;
+	return -1;
+}
+
+/* 0 a slot was taken. -1 the budget is full. *count is the running
+ * refusal total. The caller does not insert a log row.
+ */
+static int handshake_take(const char *ip, struct handshake_ticket *ticket,
+			  unsigned long long *count)
+{
+	struct in_addr addr;
+	int known = 0;
+	int unnamed = 1;
+	int i;
+	int free_slot = -1;
+	int rc = 0;
+
+	memset(ticket, 0, sizeof *ticket);
+	memset(&addr, 0, sizeof addr);
+	if (ip != NULL && ip[0] != '\0' && inet_pton(AF_INET, ip, &addr) == 1)
+		unnamed = 0;
+	if (!unnamed)
+		known = host_known(&addr);
+	pthread_mutex_lock(&conn_mu);
+	if (handshake_out >= COMM_HANDSHAKE_MAX) {
+		rc = handshake_refuse(count);
+		goto out;
+	}
+	if (unnamed) {
+		if (unknown_shakes >= COMM_HANDSHAKE_PER_ADDR) {
+			rc = handshake_refuse(count);
+			goto out;
+		}
+		unknown_shakes++;
+		handshake_out++;
+		ticket->unnamed = 1;
+		goto out;
+	}
+	if (known) {
+		handshake_out++;
+		ticket->known = 1;
+		ticket->addr = addr;
+		goto out;
+	}
+	for (i = 0; i < COMM_HANDSHAKE_MAX; i++) {
+		if (shake_used[i] && shake_addr[i].s_addr == addr.s_addr) {
+			if (shake_count[i] >= COMM_HANDSHAKE_PER_ADDR) {
+				rc = handshake_refuse(count);
+				goto out;
+			}
+			shake_count[i]++;
+			handshake_out++;
+			ticket->addr = addr;
+			goto out;
+		}
+		if (!shake_used[i] && free_slot < 0)
+			free_slot = i;
+	}
+	if (free_slot < 0) {
+		rc = handshake_refuse(count);
+		goto out;
+	}
+	shake_used[free_slot] = 1;
+	shake_addr[free_slot] = addr;
+	shake_count[free_slot] = 1;
+	handshake_out++;
+	ticket->addr = addr;
+out:
+	pthread_mutex_unlock(&conn_mu);
+	return rc;
+}
+
+static void handshake_release(const struct handshake_ticket *ticket)
+{
+	int i;
+
+	if (ticket == NULL)
+		return;
+	pthread_mutex_lock(&conn_mu);
+	if (ticket->known) {
+		if (handshake_out > 0)
+			handshake_out--;
+		pthread_mutex_unlock(&conn_mu);
+		return;
+	}
+	if (ticket->unnamed) {
+		if (handshake_out > 0)
+			handshake_out--;
+		if (unknown_shakes > 0)
+			unknown_shakes--;
+		pthread_mutex_unlock(&conn_mu);
+		return;
+	}
+	for (i = 0; i < COMM_HANDSHAKE_MAX; i++) {
+		if (!shake_used[i] || shake_addr[i].s_addr != ticket->addr.s_addr)
+			continue;
+		if (shake_count[i] > 0)
+			shake_count[i]--;
+		if (shake_count[i] == 0)
+			shake_used[i] = 0;
+		if (handshake_out > 0)
+			handshake_out--;
+		break;
+	}
+	pthread_mutex_unlock(&conn_mu);
+}
+
+/* SO_RCVTIMEO covers one recv. The login deadline is the wall clock
+ * from accept. 0 armed. -1 none left, or the socket option failed.
+ */
+static int arm_login_wait(int fd, const struct timespec *start)
+{
+	struct timespec now;
+	struct timeval tv;
+	long long elapsed_us;
+	long long left_us;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+		return -1;
+	elapsed_us = ((long long)now.tv_sec - (long long)start->tv_sec) * 1000000LL +
+		     ((long long)now.tv_nsec - (long long)start->tv_nsec) / 1000LL;
+	left_us = (long long)COMM_LOGIN_DEADLINE_SEC * 1000000LL - elapsed_us;
+	if (left_us <= 0)
+		return -1;
+	tv.tv_sec = (time_t)(left_us / 1000000LL);
+	tv.tv_usec = (suseconds_t)(left_us % 1000000LL);
+	if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0)
+		return -1;
+	return 0;
+}
+
+/* Same results as read_full. Each recv is armed with the time left,
+ * so a trickle cannot restart a full 5-second timer. A deadline
+ * that has already passed is ETIMEDOUT.
+ */
+static int read_login(int fd, void *buf, size_t n, const struct timespec *start)
+{
+	uint8_t *p = buf;
+
+	while (n > 0) {
+		ssize_t got;
+
+		if (arm_login_wait(fd, start) != 0) {
+			errno = ETIMEDOUT;
+			return -1;
+		}
+		got = recv(fd, p, n, 0);
+		if (got == 0)
+			return 1;
+		if (got < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		p += (size_t)got;
+		n -= (size_t)got;
+	}
+	return 0;
+}
+
+static void handle_client(int fd, const struct handshake_ticket *ticket, int *held,
+			  const struct timespec *login_start)
 {
 	struct proto_frame frame;
 	struct proto_login_key body;
@@ -5053,12 +5354,13 @@ static void handle_client(int fd)
 
 	peer_addr(fd, peer, sizeof peer);
 	ip = peer[0] != '\0' ? peer : NULL;
-	tv.tv_sec = 5;
-	tv.tv_usec = 0;
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+	if (login_start == NULL) {
+		deny_frame(fd, "timeout");
+		return;
+	}
 	memset(&frame, 0, sizeof frame);
 	memset(&body, 0, sizeof body);
-	rd = read_full(fd, &frame, sizeof frame);
+	rd = read_login(fd, &frame, sizeof frame, login_start);
 	if (rd != 0) {
 		deny_frame(fd, read_fail(rd));
 		return;
@@ -5083,7 +5385,7 @@ static void handle_client(int fd)
 		deny_frame(fd, "bad reserved");
 		return;
 	}
-	rd = read_full(fd, &body, sizeof body);
+	rd = read_login(fd, &body, sizeof body, login_start);
 	if (rd != 0) {
 		deny_frame(fd, read_fail(rd));
 		return;
@@ -5115,6 +5417,10 @@ static void handle_client(int fd)
 			   slot == -2 ? COMM_DISC_SECOND_LOGIN : COMM_DISC_CLIENT,
 			   ip, slot == -2 ? NULL : "server full", NULL);
 		return;
+	}
+	if (held != NULL && *held) {
+		handshake_release(ticket);
+		*held = 0;
 	}
 	belief = open_belief(&result);
 	memset(&share, 0, sizeof share);
@@ -5308,13 +5614,20 @@ out:
 
 static void *client_thread(void *arg)
 {
-	int fd = (int)(intptr_t)arg;
+	struct client_arg *box = arg;
+	struct handshake_ticket ticket;
+	struct timespec start;
+	int fd;
+	int held = 1;
 
-	handle_client(fd);
+	fd = box->fd;
+	ticket = box->ticket;
+	start = box->start;
+	free(box);
+	handle_client(fd, &ticket, &held, &start);
 	close(fd);
-	pthread_mutex_lock(&conn_mu);
-	threads_out--;
-	pthread_mutex_unlock(&conn_mu);
+	if (held)
+		handshake_release(&ticket);
 	return NULL;
 }
 
@@ -5680,9 +5993,16 @@ int main(int argc, char **argv)
 			return 1;
 		}
 	}
+	submit_job(JOB_HOSTS, NULL, 0, 0, NULL, NULL, NULL);
 	for (;;) {
 		int client = accept(listen_fd, NULL, NULL);
 		pthread_t thr;
+		struct client_arg *box;
+		struct handshake_ticket ticket;
+		struct timespec start;
+		unsigned long long refused = 0;
+		char ip[46];
+		char why[64];
 
 		if (client < 0) {
 			if (errno == EINTR || errno == ECONNABORTED)
@@ -5691,26 +6011,33 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		fcntl(client, F_SETFD, FD_CLOEXEC);
-		pthread_mutex_lock(&conn_mu);
-		if (threads_out >= (int)PROTO_CONTROL_REGION_SESSION_CAP) {
-			pthread_mutex_unlock(&conn_mu);
-			note_refused(client, "server full", 0);
-			{
-				char ip[46];
-
-				peer_addr(client, ip, sizeof ip);
-				submit_job(JOB_DENIAL, NULL, 0, 0, ip, "server full", NULL);
-			}
+		if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
+			note("login clock failed\n");
 			close(client);
 			continue;
 		}
-		threads_out++;
-		pthread_mutex_unlock(&conn_mu);
-		if (pthread_create(&thr, &attr, client_thread, (void *)(intptr_t)client) != 0) {
+		peer_addr(client, ip, sizeof ip);
+		if (handshake_take(ip[0] != '\0' ? ip : NULL, &ticket, &refused) != 0) {
+			if (snprintf(why, sizeof why, "handshake full %llu", refused) < 0)
+				snprintf(why, sizeof why, "handshake full");
+			note_refused(client, why, 0);
+			close(client);
+			continue;
+		}
+		box = malloc(sizeof *box);
+		if (box == NULL) {
+			note("handshake was not started\n");
+			handshake_release(&ticket);
+			close(client);
+			continue;
+		}
+		box->fd = client;
+		box->ticket = ticket;
+		box->start = start;
+		if (pthread_create(&thr, &attr, client_thread, box) != 0) {
 			note("connection thread failed\n");
-			pthread_mutex_lock(&conn_mu);
-			threads_out--;
-			pthread_mutex_unlock(&conn_mu);
+			free(box);
+			handshake_release(&ticket);
 			close(client);
 		}
 	}
