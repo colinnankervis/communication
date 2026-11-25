@@ -114,23 +114,34 @@ and does not write `proto_comp_identity.family_id`. Login does
 not spawn a body. After HELLO the worker sends `PROTO_VIEW_CASTE`
 (type 15, 8 bytes). Birth and death are `PROTO_VIEW_ROSTER`
 (type 16, 24 bytes). `caste.id` is not inside `LGN1`.
-The table
-holds `PROTO_CONTROL_REGION_SESSION_CAP` (64) connections. A
-further TCP connection is accepted, logged as a denial with reason
-`server full`, and closed before the login frame is read. That
-insert waits on the logging thread.
+The player table
+holds `PROTO_CONTROL_REGION_SESSION_CAP` (64) seats. Unfinished
+hellos are a separate budget of 16. A stranger address may hold 4.
+An address in `core.hosts` has no per-address cap and still counts
+toward the 16. An address that cannot be named shares one bucket,
+also capped at 4. That set is loaded once before accept. A full
+handshake budget is one stderr line, `handshake full` and the
+running refusal count, and the socket is closed. That refusal does
+not insert `communication_log`. A valid key that then finds the
+player table full is still `server full` on that connection's
+thread. The login bytes must finish within 5 seconds of accept.
+Each login `recv` is limited to the time left on that clock. An envelope longer than the ring payload
+closes the socket and is not drained. One stderr line says `bad
+size`. The disconnect row does not store that cause.
 
 A refused connection is one line on stderr, written before the
 socket is closed. The line names the peer, from getpeername, and
 the check that failed: timeout, short read, bad magic, bad
 version, bad type, bad size, bad reserved, unknown key, expired,
 non-expiring, not a member, team membership, agent id, database
-down, caste, already connected, or server full. The account id is included when the
+down, caste, already connected, server full, or handshake full.
+The account id is included when the
 key had already matched. An unknown agent key has no account id.
-A bad frame has no account id. A server-full close before
-the login is read has none either. The key and the hash stay off
+A bad frame has no account id. A handshake-budget refusal has
+none either. The key and the hash stay off
 the line. The log row stores the dotted address in `ip`. A denial
-stores that cause in `reason`. `already connected` stays
+stores that cause in `reason`. A handshake-budget refusal does
+not. `already connected` stays
 `disconnect_second_login` with `reason` null. The stderr line is
 unchanged. A quit, an idle close, an expiry close, and a kick stay
 in the communication log.
@@ -272,9 +283,13 @@ the logging thread and waits its turn there. It does not hold the
 database connection. The idle thread does not hold that connection
 and does not map the region. The signal thread does not touch the
 region or the database client. `accept` returns to the next client
-as soon as the connection thread is started. The game listen
-backlog is the session cap. The logging thread is one MariaDB
-connection for every player. Expiry refresh and the disconnect
+as soon as the connection thread is started. A handshake-budget
+refusal closes in the accept loop and does not call the logging
+thread. The game listen backlog stays the player-table cap. The
+player table is 64 seats. Unfinished hellos are counted apart from
+that table. The logging thread is one MariaDB
+connection for every player. It reads `core.hosts.address` once
+before accept. Expiry refresh and the disconnect
 delete are per `user_id`.
 
 
