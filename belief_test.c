@@ -73,7 +73,7 @@ static void test_merge_and_file(void)
 	obj.object_id = 11;
 	obj.x = 1;
 	obj.y = 1;
-	obj.designation_id = 10;
+	obj.designation_id = 51;
 	expect(belief_merge(map, &win, cells, PROTO_VIEW6_CELLS, &obj, 1, NULL, 0, 3, 2) == 1,
 	       "merge changes");
 	expect(at(map, 1, 1)->terrain_id == 4 && at(map, 1, 1)->watermark == 2, "seen cell");
