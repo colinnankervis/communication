@@ -2891,6 +2891,15 @@ static void origin_save(int slot, int caste, uint64_t actor, int32_t ox, int32_t
 	}
 }
 
+static int object_carried(const struct proto_map_object *obj)
+{
+	return (obj->flags & (uint32_t)PROTO_OBJECT_CARRIED) != 0;
+}
+
+/* The object's cell. A carried player or agent is published at the
+ * positioned holder's cell, so the window centers there. No object
+ * leaves the origin at (0, 0).
+ */
 static void map6_center(const struct proto_map_object *objects, uint32_t n, uint64_t actor,
 			int caste, int32_t *cx, int32_t *cy)
 {
@@ -2961,6 +2970,16 @@ static int map6_keep_op(uint16_t code, const uint8_t *body, uint32_t n, int32_t 
 		if (n < sizeof obj)
 			return -1;
 		memcpy(&obj, body, sizeof obj);
+		if (object_carried(&obj)) {
+			if (code == (uint16_t)PROTO_DELTA_OBJECT_REPLACE) {
+				*keep = 1;
+				*rewrite = 1;
+				*remove_id = obj.object_id;
+				return 0;
+			}
+			*keep = 0;
+			return 0;
+		}
 		if (in_view9(obj.x, obj.y, ox, oy)) {
 			*keep = 1;
 			return 0;
@@ -2993,6 +3012,8 @@ static int send_window_names(struct bytebuf *out, const struct proto_map6_pub *p
 	uint32_t n = 0;
 
 	for (i = 0; i < nobj && i < pub_n; i++) {
+		if (object_carried(&objects[i]))
+			continue;
 		if (!in_view9(objects[i].x, objects[i].y, ox, oy))
 			continue;
 		if (pubs[i].name_len > 0 && pubs[i].name_len <= PROTO_VIEW_NAME_MAX)
@@ -3008,6 +3029,8 @@ static int send_window_names(struct bytebuf *out, const struct proto_map6_pub *p
 		uint16_t len;
 		size_t pad_n;
 
+		if (object_carried(&objects[i]))
+			continue;
 		if (!in_view9(objects[i].x, objects[i].y, ox, oy))
 			continue;
 		len = pubs[i].name_len;
@@ -3150,6 +3173,8 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 			origins_x[i] = win.origin_x;
 			origins_y[i] = win.origin_y;
 			for (o = 0; o < m6->object_count && nshown < PROTO_VIEW_MAX_OBJECTS; o++) {
+				if (object_carried(&objects[o]))
+					continue;
 				if (!in_view9(objects[o].x, objects[o].y, win.origin_x,
 					      win.origin_y))
 					continue;

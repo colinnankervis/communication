@@ -2,7 +2,7 @@
 
 ## Viewport (Phase 1, built)
 
-Extract centered 9×9 (actor at local (4,4)). Origin may be negative. Cells outside the world are empty (terrain_id 0). Carry origin/offset, publisher tag, world_gen, per-cell watermarks. Viewport-only remains a supported consumption mode.
+Extract centered 9×9 (actor at local (4,4)). A carried player or agent is centered on the positioned holder, walking out through a holder that has no cell. The wire object list and the name table omit that carried record. Origin may be negative. Cells outside the world are empty (terrain_id 0). Carry origin/offset, publisher tag, world_gen, per-cell watermarks. Viewport-only remains a supported consumption mode.
 
 ## Local belief maps (Phase 2, built)
 
