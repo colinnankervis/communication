@@ -59,6 +59,15 @@ threads do not share a session mutex and do not take the map lock.
 This version does not add a map after startup. There is no map
 daemon and no lock daemon.
 
+The unbuilt scaffold maps fd 16 read-only and fd 9 read-write.
+Fd 5 is not used. The session thread computes the leaf from the
+actor's published cell and enqueues on that leaf's queue. It
+reads the owner id only to wake that worker. Neighbor leaves are
+read-only and are not enqueued. A wrong-leaf status is resent on
+the new leaf and is not a view result. The layout is
+`protocol/docs/architecture/scaffold.md`. The belief files are
+`map6.md`.
+
 
 Login
 -----

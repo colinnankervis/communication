@@ -1,6 +1,6 @@
 ## Project instructions
 
-- The public face of a game. `communication.c` is the program. `build/communication` is the binary. The master passes the listen fd, the control fd, the map fd, the database, and the port. The master role `core_daemons=yes` is what spawns this process, and that spawn passes `--bus-read-fd` and `--bus-write-fd`. This process does not choose them and does not spawn further daemons. The bus is one thread. Its working directory is `<game>/comm`.
+- The public face of a game. `communication.c` is the program. `build/communication` is the binary. The master passes the listen fd, the control fd, the map fd, the database, and the port. The master role `core_daemons=yes` is what spawns this process, and that spawn passes `--bus-read-fd` and `--bus-write-fd`. This process does not choose them and does not spawn further daemons. The bus is one thread. Its working directory is `<game>/comm`. This version's map fd is fd 5. The unbuilt scaffold phase maps fd 16 read-only and fd 9 read-write. That phase is `docs/architecture/communication-daemon.md`.
 - It links `libruleset6.a` and selects `sim_ruleset6_export` when `ruleset_name` matches. An unknown name exits. A later ruleset is another export beside that call. The ruleset body stays in the ruleset repository. This process extracts the centered 9×9 and sends it on the session. It does not decide movement, harvest, or affordances.
 - It does not talk to simulation by socket. They share the memory the master allocated. One thread per accepted socket, up to the session cap. The logging thread is the only holder of the database connection.
 - `config/communication.cnf` is the MariaDB sample. The installed file is `/etc/gamed/communication.cnf`.
@@ -27,6 +27,8 @@ Each decision has one owner. Another repository keeps a note only when that proc
 | Tables and grants | historian |
 | Process spawn and game.conf | master |
 | Shared maps and desires, once those exist | message |
+| Utility to create map-trees and stores | map_creator |
+
 
 This repository owns communication. Do not restate another owner's decision. Do not move or delete architecture notes unless this session was asked to sort documents. An unbuilt phase stays.
 
