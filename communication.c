@@ -18,9 +18,11 @@
  * A missing membership row shuts that socket down. On
  * success a player login asks the simulation to place that account's
  * object, then this process sends one view HELLO, one snapshot, and
- * one actions message. A ruleset6 login whose belief_map flag is set
- * also receives an account frame and keeps a belief map. A clear
- * flag does not. An agent does not ENTER. It still receives
+ * one actions message. A ruleset6 login whose belief map was opened
+ * also receives an account frame and keeps that map. A login on a
+ * team whose map was not opened receives the frame with the team
+ * name and belief_map 0. A clear flag with no team does not. An
+ * agent does not ENTER. It still receives
  * HELLO and the snapshot. send_observation already
  * copies the map when the account has no body. entered stays 0, so
  * the socket close does not post LEAVE. An agent uses the same view
@@ -252,6 +254,9 @@ struct job_result {
 	uint8_t login_type;
 	uint64_t login_id;
 	uint32_t team_id;
+	/* team.name when it can be sent. team_len 0 sends no bytes. */
+	char team_name[PROTO_TEAM_NAME_MAX + 1];
+	uint8_t team_len;
 	struct comm_member roster[COMM_ROSTER_CAP];
 	/* Set when accept is 0. A string literal. Never a key or a hash. */
 	const char *reason;
@@ -1074,27 +1079,40 @@ static int load_agent_profile(MYSQL *db, uint64_t agent_id, struct job_result *r
 	return 0;
 }
 
-/* 0 and *team_id set. 0 means this login is not on a team.
- * -1 the statement failed. -2 the login is on more than one team.
- * An id that does not fit the ring header is logged and stored as 0.
+/* 0 and the team fields set. team_id 0 means this login is not on a
+ * team. -1 the statement failed. -2 the login is on more than one
+ * team. An id that does not fit the ring header is logged and stored
+ * as 0. A name that cannot be sent keeps the id and leaves team_len 0.
  */
-static int load_team(MYSQL *db, uint8_t login_type, uint64_t login_id, uint32_t *team_id)
+static int load_team(MYSQL *db, uint8_t login_type, uint64_t login_id,
+		     struct job_result *result)
 {
 	MYSQL_STMT *st;
-	char sql[256];
+	char sql[512];
 	MYSQL_BIND in[2];
-	MYSQL_BIND out;
+	MYSQL_BIND out[2];
+	char name[PROTO_TEAM_NAME_MAX + 1];
+	char saved[PROTO_TEAM_NAME_MAX + 1];
+	unsigned long name_len = 0;
+	unsigned long saved_len = 0;
+	char name_null = 0;
 	uint64_t raw = 0;
 	uint64_t first = 0;
 	char raw_null = 0;
 	int fetch;
 	int rows = 0;
+	int name_bad = 0;
 	int n;
 
-	*team_id = 0;
+	result->team_id = 0;
+	result->team_len = 0;
+	result->team_name[0] = '\0';
+	memset(saved, 0, sizeof saved);
 	n = snprintf(sql, sizeof sql,
-		"SELECT team_id FROM `%s`.team_member WHERE login_type = ? AND login_id = ? LIMIT 2",
-		game_database);
+		"SELECT m.team_id, t.name FROM `%s`.team_member m "
+		"JOIN `%s`.team t ON t.id = m.team_id "
+		"WHERE m.login_type = ? AND m.login_id = ? LIMIT 2",
+		game_database, game_database);
 	if (n < 0 || (size_t)n >= sizeof sql)
 		return -1;
 	st = mysql_stmt_init(db);
@@ -1112,12 +1130,18 @@ static int load_team(MYSQL *db, uint8_t login_type, uint64_t login_id, uint32_t 
 	in[1].buffer_type = MYSQL_TYPE_LONGLONG;
 	in[1].buffer = &login_id;
 	in[1].is_unsigned = 1;
-	memset(&out, 0, sizeof out);
-	out.buffer_type = MYSQL_TYPE_LONGLONG;
-	out.buffer = &raw;
-	out.is_unsigned = 1;
-	out.is_null = &raw_null;
-	if (mysql_stmt_bind_param(st, in) != 0 || mysql_stmt_bind_result(st, &out) != 0 ||
+	memset(out, 0, sizeof out);
+	memset(name, 0, sizeof name);
+	out[0].buffer_type = MYSQL_TYPE_LONGLONG;
+	out[0].buffer = &raw;
+	out[0].is_unsigned = 1;
+	out[0].is_null = &raw_null;
+	out[1].buffer_type = MYSQL_TYPE_STRING;
+	out[1].buffer = name;
+	out[1].buffer_length = sizeof name;
+	out[1].length = &name_len;
+	out[1].is_null = &name_null;
+	if (mysql_stmt_bind_param(st, in) != 0 || mysql_stmt_bind_result(st, out) != 0 ||
 	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
 		note("team membership: errno %d\n", mysql_stmt_errno(st));
 		mysql_stmt_close(st);
@@ -1126,6 +1150,9 @@ static int load_team(MYSQL *db, uint8_t login_type, uint64_t login_id, uint32_t 
 	while (rows < 2) {
 		raw = 0;
 		raw_null = 0;
+		name_len = 0;
+		name_null = 0;
+		memset(name, 0, sizeof name);
 		fetch = mysql_stmt_fetch(st);
 		if (fetch == MYSQL_NO_DATA)
 			break;
@@ -1142,8 +1169,17 @@ static int load_team(MYSQL *db, uint8_t login_type, uint64_t login_id, uint32_t 
 			mysql_stmt_close(st);
 			return -1;
 		}
-		if (rows == 0)
+		if (rows == 0) {
 			first = raw;
+			name_bad = fetch == MYSQL_DATA_TRUNCATED || name_null ||
+				name_len == 0 || name_len > PROTO_TEAM_NAME_MAX ||
+				!proto_team_name_ok((const uint8_t *)name, (uint8_t)name_len);
+			if (!name_bad) {
+				memcpy(saved, name, name_len);
+				saved[name_len] = '\0';
+				saved_len = name_len;
+			}
+		}
 		rows++;
 	}
 	mysql_stmt_close(st);
@@ -1155,7 +1191,14 @@ static int load_team(MYSQL *db, uint8_t login_type, uint64_t login_id, uint32_t 
 		note("team id does not fit\n");
 		return 0;
 	}
-	*team_id = (uint32_t)first;
+	result->team_id = (uint32_t)first;
+	if (name_bad) {
+		note("team name was not sent\n");
+		return 0;
+	}
+	memcpy(result->team_name, saved, saved_len);
+	result->team_name[saved_len] = '\0';
+	result->team_len = (uint8_t)saved_len;
 	return 0;
 }
 
@@ -1273,8 +1316,7 @@ static int match_key(MYSQL *db, const char *hash, struct job_result *result, con
 	result->login_type = 1;
 	result->login_id = user_id;
 	{
-		uint32_t team_id = 0;
-		int team = load_team(db, 1, user_id, &team_id);
+		int team = load_team(db, 1, user_id, result);
 
 		if (team == -2) {
 			log_event(db, "denial", 1, user_id, 0, 0, ip, "team membership");
@@ -1285,7 +1327,6 @@ static int match_key(MYSQL *db, const char *hash, struct job_result *result, con
 			result->reason = "database down";
 			return -1;
 		}
-		result->team_id = team_id;
 	}
 	if (log_event(db, "connection", 1, user_id, 0, 0, ip, NULL) != 0) {
 		result->reason = "database down";
@@ -1416,8 +1457,7 @@ static int match_agent(MYSQL *db, const char *hash, struct job_result *result, c
 	result->login_type = 2;
 	result->login_id = agent_id;
 	{
-		uint32_t team_id = 0;
-		int team = load_team(db, 2, agent_id, &team_id);
+		int team = load_team(db, 2, agent_id, result);
 
 		if (team == -2) {
 			log_event(db, "denial", 0, 0, 1, agent_id, ip, "team membership");
@@ -1428,7 +1468,6 @@ static int match_agent(MYSQL *db, const char *hash, struct job_result *result, c
 			result->reason = "database down";
 			return -1;
 		}
-		result->team_id = team_id;
 	}
 	if (log_event(db, "connection", 0, 0, 1, agent_id, ip, NULL) != 0) {
 		result->reason = "database down";
@@ -5059,13 +5098,29 @@ static void deny_frame(int fd, const char *why)
 	submit_job(JOB_DENIAL, NULL, 0, 0, ip, why, NULL);
 }
 
-static int send_account(int fd)
+static int send_account(int fd, const struct job_result *result, int belief_on)
 {
 	struct proto_view_account body;
+	uint8_t raw[sizeof body + PROTO_TEAM_NAME_MAX];
+	uint32_t n;
 
+	if (result == NULL)
+		return -1;
 	memset(&body, 0, sizeof body);
-	body.belief_map = 1;
-	return send_view(fd, (uint16_t)PROTO_VIEW_ACCOUNT, &body, (uint32_t)sizeof body);
+	memset(raw, 0, sizeof raw);
+	body.belief_map = belief_on ? 1 : 0;
+	if (result->team_len > 0 && result->team_len <= PROTO_TEAM_NAME_MAX &&
+	    proto_team_name_ok((const uint8_t *)result->team_name, result->team_len))
+		body.team_len = result->team_len;
+	if (body.belief_map == 0 && body.team_len == 0)
+		return 0;
+	memcpy(raw, &body, sizeof body);
+	n = (uint32_t)sizeof body;
+	if (body.team_len != 0) {
+		memcpy(raw + n, result->team_name, body.team_len);
+		n += body.team_len;
+	}
+	return send_view(fd, (uint16_t)PROTO_VIEW_ACCOUNT, raw, n);
 }
 
 static void belief_line(const char *line)
@@ -5493,7 +5548,8 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 			}
 			bind_agent_belief(belief, slot, &result, caste_name);
 		}
-		if (belief != NULL && send_account(fd) != 0) {
+		if ((belief != NULL || result.team_len != 0) &&
+		    send_account(fd, &result, belief != NULL) != 0) {
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
@@ -5604,7 +5660,8 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 			}
 			bind_agent_belief(belief, slot, &result, caste_name);
 		}
-		if (belief != NULL && send_account(fd) != 0) {
+		if ((belief != NULL || result.team_len != 0) &&
+		    send_account(fd, &result, belief != NULL) != 0) {
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
