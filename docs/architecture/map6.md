@@ -27,6 +27,19 @@ A system-channel request (`PROTO_VIEW_MAP_REQUEST`, no actor_id) is answered fro
 
 The team-membership SELECT runs at login for both flag values.
 
+## Scaffold belief (unbuilt)
+
+The built belief image stays one file the size of the published world. The scaffold phase stores the leaves this login has seen. Each seen leaf is one 200×200 image. A leaf never merged has no file and no RAM image.
+
+The directory name is the basename Phase 2 uses as the single file name, including `.str` when `root_store_location` has that suffix. The leaf file is `<leaf>.str` under it:
+
+- `<cwd>/players/<core.users.username>/<basename>/<leaf>.str`
+- `<cwd>/agents/<agent_profile.agent_name>/<caste.display_name>/<basename>/<leaf>.str`
+
+`<leaf>` is the leaf index. `flush=off`, a missing key, or a name that cannot be a path stays in RAM and creates nothing. `flush=on` writes each leaf the merge changed, temp then `fsync` then rename, and writes again when the session ends. A leaf the simulation later punches stays in this set.
+
+The session thread stitches the 9×9 from the present leaves the window touches, then merges by world coordinate into those leaf images. The wire snapshot is still that 9×9. A map request is answered from the leaf set in slices with world origins. A window `world_gen` that differs resets the leaf set. Team fan-out still sends the viewport. Message still stores no map. The descriptors and the leaf index are `protocol/docs/architecture/scaffold.md`.
+
 ## Phase 3 pub/sub (built)
 
 Two rings per game are shared by all teams. The master creates them when its role is `core_daemons=yes` and passes `--bus-read-fd` and `--bus-write-fd`. That role is what spawns this process. One bus thread posts and pulls. With no rings, publish and apply do nothing, and Phase 2 is unchanged. One of those flags without the other is a usage error.
