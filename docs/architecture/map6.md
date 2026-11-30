@@ -25,7 +25,7 @@ Every 9×9 built for an actor of this login is merged by world coordinate, then 
 
 A system-channel request (`PROTO_VIEW_MAP_REQUEST`, no actor_id) is answered from this image. Each frame is one slice of at most `PROTO_VIEW_MAX_CELLS` cells, with that slice's origin. `PROTO_VIEW_MORE` is set on every frame except the last. Objects travel with the slice that contains them. A request that names the current `world_gen` and a base watermark is one delta of newer cells and objects, or the chunked image when the ops would pass `PROTO_DELTA_MAX` or the base does not match. A clear flag consumes a well-formed request and sends no frames.
 
-The team-membership SELECT runs at login for both flag values.
+The team-membership SELECT runs at login for both flag values and reads `team.name` with the id.
 
 ## Scaffold belief (unbuilt)
 
@@ -44,7 +44,7 @@ The session thread stitches the 9×9 from the present leaves the window touches,
 
 Two rings per game are shared by all teams. The master creates them when its role is `core_daemons=yes` and passes `--bus-read-fd` and `--bus-write-fd`. That role is what spawns this process. One bus thread posts and pulls. With no rings, publish and apply do nothing, and Phase 2 is unchanged. One of those flags without the other is a usage error.
 
-The login SELECT is `team_id` with `LIMIT 2`, for both flag values. No row stores team 0 and the login continues. One row stores that id. Two rows fail the login with reason `team membership` and write no denial. A SQL error fails the login as the database being down. An id of 0, or an id that does not fit a uint32, is logged as `team id does not fit` and stored as 0. That login does not publish.
+The login SELECT is `team_id` and `team.name` with `LIMIT 2`, for both flag values. No row stores team 0 and the login continues. One row stores that id. Two rows fail the login with reason `team membership` and write no denial. A SQL error fails the login as the database being down. An id of 0, or an id that does not fit a uint32, is logged as `team id does not fit` and stored as 0. That login does not publish. A name that is empty, truncated, or not printable ASCII is logged as `team name was not sent` and the frame carries no name. The id is still stored. The account frame is sent when the cache was opened. It is also sent when the cache was not opened and the login has a team name, with `belief_map` 0. A clear flag with no team omits the frame.
 
 If the belief map is set and the login is a team member:
 - after each local actor merge that changes the image, publish that viewport (`team_id` in the header) to the comm→message ring. A clock tick alone does not publish. A second body on the same cell does not publish that window again.
