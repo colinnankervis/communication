@@ -13,9 +13,9 @@
  * thread matches the hash and writes the communication log. The
  * row stores the peer address when the peer can be named. A denial
  * stores the cause already printed on stderr. That
- * thread is the only one that holds the database connection. A
- * live session that has a team is checked about once a second.
- * A missing membership row shuts that socket down. On
+ * thread is the only one that holds the database connection. It
+ * matches the login and writes the log. It does not read team
+ * membership after that login. On
  * success a player login asks the simulation to place that account's
  * object, then this process sends one view HELLO, one snapshot, and
  * one actions message. A ruleset6 login whose belief map was opened
@@ -202,7 +202,6 @@ struct conn_slot {
 	uint32_t login_type;
 	uint64_t login_id;
 	uint32_t team_id;
-	int team_gone;
 	int64_t activity;
 	uint64_t deadline;
 	uint8_t roster_n;
@@ -1849,140 +1848,6 @@ static int clear_active(MYSQL **db)
 	return 0;
 }
 
-/* One line when the read starts failing, and one when it works
- * again. A failed read does not disconnect the sessions.
- */
-static int team_scan_down;
-
-static void scan_teams(MYSQL **db)
-{
-	struct {
-		uint32_t slot;
-		uint32_t team_id;
-		uint32_t login_type;
-		uint64_t login_id;
-	} watch[PROTO_CONTROL_REGION_SESSION_CAP];
-	uint32_t n = 0;
-	uint32_t i;
-	MYSQL_STMT *st;
-	char sql[256];
-	int nw;
-
-	pthread_mutex_lock(&conn_mu);
-	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
-		if (!conns[i].on || conns[i].down || conns[i].team_gone || conns[i].team_id == 0)
-			continue;
-		watch[n].slot = i;
-		watch[n].team_id = conns[i].team_id;
-		watch[n].login_type = conns[i].login_type;
-		watch[n].login_id = conns[i].login_id;
-		n++;
-	}
-	pthread_mutex_unlock(&conn_mu);
-	if (n == 0)
-		return;
-	if (db_live(db) != 0) {
-		if (!team_scan_down) {
-			note("team membership was not read\n");
-			team_scan_down = 1;
-		}
-		return;
-	}
-	nw = snprintf(sql, sizeof sql,
-		      "SELECT 1 FROM `%s`.team_member "
-		      "WHERE team_id = ? AND login_type = ? AND login_id = ? LIMIT 1",
-		      game_database);
-	if (nw < 0 || (size_t)nw >= sizeof sql) {
-		if (!team_scan_down) {
-			note("team membership was not read\n");
-			team_scan_down = 1;
-		}
-		return;
-	}
-	st = mysql_stmt_init(*db);
-	if (st == NULL || mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0) {
-		if (st != NULL)
-			mysql_stmt_close(st);
-		if (!team_scan_down) {
-			note("team membership was not read\n");
-			team_scan_down = 1;
-		}
-		return;
-	}
-	if (team_scan_down) {
-		note("team membership was read\n");
-		team_scan_down = 0;
-	}
-	for (i = 0; i < n; i++) {
-		MYSQL_BIND in[3];
-		MYSQL_BIND out;
-		uint64_t team_param;
-		unsigned char login_type;
-		uint64_t login_id;
-		unsigned char one = 0;
-		char one_null = 0;
-		int fetch;
-
-		team_param = watch[i].team_id;
-		login_type = (unsigned char)watch[i].login_type;
-		login_id = watch[i].login_id;
-		memset(in, 0, sizeof in);
-		in[0].buffer_type = MYSQL_TYPE_LONGLONG;
-		in[0].buffer = &team_param;
-		in[0].is_unsigned = 1;
-		in[1].buffer_type = MYSQL_TYPE_TINY;
-		in[1].buffer = &login_type;
-		in[1].is_unsigned = 1;
-		in[2].buffer_type = MYSQL_TYPE_LONGLONG;
-		in[2].buffer = &login_id;
-		in[2].is_unsigned = 1;
-		memset(&out, 0, sizeof out);
-		out.buffer_type = MYSQL_TYPE_TINY;
-		out.buffer = &one;
-		out.is_unsigned = 1;
-		out.is_null = &one_null;
-		if (mysql_stmt_bind_param(st, in) != 0 || mysql_stmt_bind_result(st, &out) != 0 ||
-		    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
-			if (!team_scan_down) {
-				note("team membership was not read\n");
-				team_scan_down = 1;
-			}
-			break;
-		}
-		fetch = mysql_stmt_fetch(st);
-		mysql_stmt_free_result(st);
-		if (fetch == 1) {
-			if (!team_scan_down) {
-				note("team membership was not read\n");
-				team_scan_down = 1;
-			}
-			break;
-		}
-		if (fetch == 0 || fetch == MYSQL_DATA_TRUNCATED)
-			continue;
-		if (fetch != MYSQL_NO_DATA)
-			break;
-		pthread_mutex_lock(&conn_mu);
-		if (conns[watch[i].slot].on && !conns[watch[i].slot].team_gone &&
-		    conns[watch[i].slot].team_id == watch[i].team_id &&
-		    conns[watch[i].slot].login_id == watch[i].login_id &&
-		    conns[watch[i].slot].fd >= 0) {
-			if (conns[watch[i].slot].reason != COMM_DISC_IDLE &&
-			    conns[watch[i].slot].reason != COMM_DISC_EXPIRY &&
-			    conns[watch[i].slot].reason != COMM_DISC_KICK)
-				conns[watch[i].slot].reason = COMM_DISC_ERROR;
-			conns[watch[i].slot].team_gone = 1;
-			shutdown(conns[watch[i].slot].fd, SHUT_RDWR);
-			conns[watch[i].slot].down = 1;
-			pthread_mutex_unlock(&conn_mu);
-			note("team membership is gone\n");
-		} else {
-			pthread_mutex_unlock(&conn_mu);
-		}
-	}
-	mysql_stmt_close(st);
-}
-
 static uint32_t admin_threshold(uint32_t max_occ, uint32_t cap)
 {
 	uint32_t pct;
@@ -2167,7 +2032,6 @@ static void *logging_thread(void *unused)
 					atomic_store(&active_cleared, 1);
 					return NULL;
 				}
-				scan_teams(&db);
 				admin_sample_bus(&db);
 				pthread_mutex_lock(&job_mu);
 			}
@@ -4729,7 +4593,6 @@ static int claim_slot(int fd, const struct job_result *result)
 		conns[i].login_type = result->login_type;
 		conns[i].login_id = result->login_id;
 		conns[i].team_id = result->team_id;
-		conns[i].team_gone = 0;
 		conns[i].activity = mono_sec();
 		conns[i].deadline = result->expires_unix;
 		conns[i].roster_n = 0;
@@ -4776,7 +4639,6 @@ static void release_slot(int slot)
 		conns[slot].login_type = 0;
 		conns[slot].login_id = 0;
 		conns[slot].team_id = 0;
-		conns[slot].team_gone = 0;
 		conns[slot].deadline = 0;
 		conns[slot].roster_n = 0;
 		memset(conns[slot].roster, 0, sizeof conns[slot].roster);
@@ -5561,16 +5423,7 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 			struct pollfd pfd;
 			int pr;
 			int taken;
-			int gone = 0;
 
-			pthread_mutex_lock(&conn_mu);
-			if ((uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP && conns[slot].on)
-				gone = conns[slot].team_gone;
-			pthread_mutex_unlock(&conn_mu);
-			if (gone) {
-				note_disc(slot, COMM_DISC_ERROR);
-				break;
-			}
 			if (belief != NULL) {
 				int changed = bus_apply((uint32_t)slot, belief, push_team_window,
 							&share);

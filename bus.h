@@ -1,7 +1,8 @@
 /* Communication end of the two message rings.
  * The bus thread is the only thread that posts or pulls.
  * A session thread hands it a viewport and applies what comes back.
- * With no rings open, every call does nothing.
+ * Bind and unbind queue a subscribe for that login ahead of other
+ * posts. With no rings open, every call does nothing.
  */
 #ifndef COMMUNICATION_BUS_H
 #define COMMUNICATION_BUS_H

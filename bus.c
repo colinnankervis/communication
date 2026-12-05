@@ -64,6 +64,19 @@ static int bus_on;
 static void *read_ring;
 static void *write_ring;
 
+/* One row per login. pending means message has not yet been told want. */
+struct sub_note {
+	int used;
+	int pending;
+	int have_ack;
+	uint32_t login_type;
+	uint64_t login_id;
+	uint32_t want;
+	uint32_t acked;
+};
+
+static struct sub_note subs[PROTO_CONTROL_REGION_SESSION_CAP];
+
 _Static_assert(sizeof(struct proto_msg_route) +
 		       PROTO_VIEW_MAX_OBJECTS * sizeof(struct proto_map_object) +
 		       PROTO_VIEW_MAX_OBJECTS * sizeof(struct proto_msg_name) +
@@ -138,6 +151,100 @@ static int enqueue_list(unsigned char **q, uint32_t *lens, uint32_t *n,
 	lens[*n] = length;
 	(*n)++;
 	return 0;
+}
+
+static uint32_t login_team(uint32_t login_type, uint64_t login_id, uint32_t prefer)
+{
+	uint32_t team = 0;
+	int prefer_live = 0;
+	uint32_t i;
+
+	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+		if (!slots[i].on || slots[i].login_type != login_type || slots[i].login_id != login_id)
+			continue;
+		if (prefer != 0 && slots[i].team_id == prefer)
+			prefer_live = 1;
+		if (slots[i].team_id != 0)
+			team = slots[i].team_id;
+	}
+	if (prefer_live)
+		return prefer;
+	return team;
+}
+
+/* 1 when a subscribe is waiting. Caller holds bus_mu. */
+static int queue_login(uint32_t login_type, uint64_t login_id, uint32_t prefer)
+{
+	struct sub_note *row = NULL;
+	struct sub_note *free_row = NULL;
+	uint32_t want;
+	uint32_t i;
+
+	if (login_id == 0 || (login_type != 1u && login_type != 2u))
+		return 0;
+	want = login_team(login_type, login_id, prefer);
+	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+		if (subs[i].used && subs[i].login_type == login_type && subs[i].login_id == login_id)
+			row = &subs[i];
+		else if (!subs[i].used && free_row == NULL)
+			free_row = &subs[i];
+	}
+	if (row == NULL) {
+		if (want == 0 || free_row == NULL)
+			return 0;
+		row = free_row;
+		memset(row, 0, sizeof *row);
+		row->used = 1;
+		row->login_type = login_type;
+		row->login_id = login_id;
+	}
+	if (!row->have_ack && want == 0) {
+		memset(row, 0, sizeof *row);
+		return 0;
+	}
+	if (row->have_ack && row->acked == want) {
+		row->want = want;
+		row->pending = 0;
+		return 0;
+	}
+	row->want = want;
+	row->pending = 1;
+	return 1;
+}
+
+static int take_sub(uint32_t *login_type, uint64_t *login_id, uint32_t *team)
+{
+	uint32_t i;
+
+	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+		if (!subs[i].used || !subs[i].pending)
+			continue;
+		*login_type = subs[i].login_type;
+		*login_id = subs[i].login_id;
+		*team = subs[i].want;
+		return 1;
+	}
+	return 0;
+}
+
+static void ack_sub(uint32_t login_type, uint64_t login_id, uint32_t team)
+{
+	uint32_t i;
+
+	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+		struct sub_note *row = &subs[i];
+
+		if (!row->used || !row->pending)
+			continue;
+		if (row->login_type != login_type || row->login_id != login_id || row->want != team)
+			continue;
+		row->acked = team;
+		row->have_ack = 1;
+		row->pending = 0;
+		if (team == 0)
+			memset(row, 0, sizeof *row);
+		return;
+	}
 }
 
 static void deliver(const unsigned char *payload, uint32_t length, uint32_t team)
@@ -315,10 +422,16 @@ static void *bus_main(void *unused)
 	(void)unused;
 	while (!atomic_load(&bus_stop)) {
 		struct bus_out item;
+		struct proto_msg_subscribe sub;
+		uint32_t sub_type = 0;
+		uint64_t sub_id = 0;
+		uint32_t sub_team = 0;
+		int have_sub = 0;
 		int have = 0;
 
 		pthread_mutex_lock(&bus_mu);
-		if (out_n == 0) {
+		have_sub = take_sub(&sub_type, &sub_id, &sub_team);
+		if (!have_sub && out_n == 0) {
 			struct timespec ts;
 
 			if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
@@ -329,8 +442,9 @@ static void *bus_main(void *unused)
 				}
 				pthread_cond_timedwait(&bus_cv, &bus_mu, &ts);
 			}
+			have_sub = take_sub(&sub_type, &sub_id, &sub_team);
 		}
-		if (out_n > 0) {
+		if (!have_sub && out_n > 0) {
 			item = outq[out_head];
 			out_head = (out_head + 1u) % BUS_OUT;
 			out_n--;
@@ -339,7 +453,23 @@ static void *bus_main(void *unused)
 			have = 1;
 		}
 		pthread_mutex_unlock(&bus_mu);
-		if (have) {
+		if (have_sub) {
+			memset(&sub, 0, sizeof sub);
+			sub.login_type = sub_type;
+			sub.login_id = sub_id;
+			if (proto_msg_post(write_ring, PROTO_MSG_TYPE_SUBSCRIBE, sub_team, &sub,
+					   sizeof sub) != 0) {
+				struct timespec pause;
+
+				pause.tv_sec = 0;
+				pause.tv_nsec = 1000000L;
+				nanosleep(&pause, NULL);
+			} else {
+				pthread_mutex_lock(&bus_mu);
+				ack_sub(sub_type, sub_id, sub_team);
+				pthread_mutex_unlock(&bus_mu);
+			}
+		} else if (have) {
 			(void)proto_msg_post(write_ring, item.type, item.team_id, item.bytes,
 					     item.length);
 			free(item.bytes);
@@ -472,24 +602,53 @@ int bus_open(int read_fd, int write_fd)
 
 void bus_bind(uint32_t slot, uint32_t login_type, uint64_t login_id, uint32_t team_id, int belief)
 {
+	int wake = 0;
+	int old_on = 0;
+	uint32_t old_type = 0;
+	uint64_t old_id = 0;
+
 	if (!bus_on || slot >= PROTO_CONTROL_REGION_SESSION_CAP)
 		return;
 	pthread_mutex_lock(&bus_mu);
+	if (slots[slot].on) {
+		old_on = 1;
+		old_type = slots[slot].login_type;
+		old_id = slots[slot].login_id;
+	}
 	slot_clear(&slots[slot]);
 	slots[slot].on = 1;
 	slots[slot].belief = belief ? 1 : 0;
 	slots[slot].login_type = login_type;
 	slots[slot].login_id = login_id;
 	slots[slot].team_id = team_id;
+	if (old_on && (old_type != login_type || old_id != login_id))
+		wake |= queue_login(old_type, old_id, 0);
+	wake |= queue_login(login_type, login_id, team_id);
+	if (wake)
+		pthread_cond_signal(&bus_cv);
 	pthread_mutex_unlock(&bus_mu);
 }
 
 void bus_unbind(uint32_t slot)
 {
+	int wake = 0;
+	int old_on = 0;
+	uint32_t old_type = 0;
+	uint64_t old_id = 0;
+
 	if (!bus_on || slot >= PROTO_CONTROL_REGION_SESSION_CAP)
 		return;
 	pthread_mutex_lock(&bus_mu);
+	if (slots[slot].on) {
+		old_on = 1;
+		old_type = slots[slot].login_type;
+		old_id = slots[slot].login_id;
+	}
 	slot_clear(&slots[slot]);
+	if (old_on)
+		wake = queue_login(old_type, old_id, 0);
+	if (wake)
+		pthread_cond_signal(&bus_cv);
 	pthread_mutex_unlock(&bus_mu);
 }
 
