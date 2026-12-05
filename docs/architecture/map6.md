@@ -46,13 +46,15 @@ Two rings per game are shared by all teams. The master creates them when its rol
 
 The login SELECT is `team_id` and `team.name` with `LIMIT 2`, for both flag values. No row stores team 0 and the login continues. One row stores that id. Two rows fail the login with reason `team membership` and write no denial. A SQL error fails the login as the database being down. An id of 0, or an id that does not fit a uint32, is logged as `team id does not fit` and stored as 0. That login does not publish. A name that is empty, truncated, or not printable ASCII is logged as `team name was not sent` and the frame carries no name. The id is still stored. The account frame is sent when the cache was opened. It is also sent when the cache was not opened and the login has a team name, with `belief_map` 0. A clear flag with no team omits the frame.
 
+That read is the last one for the seat. Bind posts a subscribe slot when the login's team is non-zero. Another slot of the same login with the same team does not post again. The last unbind of that login posts `team_id` 0. A flag-clear seat with a team is announced. The logging thread does not query `team_member` after login. A live socket keeps the team it logged in with until it disconnects. A game-master kick or destroy still closes the seat.
+
 If the belief map is set and the login is a team member:
 - after each local actor merge that changes the image, publish that viewport (`team_id` in the header) to the comm→message ring. A clock tick alone does not publish. A second body on the same cell does not publish that window again.
 - on receipt from the message→comm ring, merge it into the local belief map when this session's team matches.
 
 Same-login sibling sessions are updated in this process at publish time. A received viewport is not published again. Affordances and cargo are not put on the ring. A changed receipt is flushed when `flush=on`. After this session has answered a map request, that window is also sent as a `MAP_DELTA`, so the client's cache updates while it stays connected. The login image is not interrupted by that delta.
 
-Flag clear: ignore map traffic. A vanished membership row still disconnects that session. The logging thread writes `team membership is gone` once, sets the error disconnect reason when the reason is not idle, expiry, or kick, and shuts the socket down. A SQL failure on that scan does not disconnect the session.
+Flag clear: ignore map traffic. The subscribe for that login still goes out, so team chat can reach the seat.
 
 This process remains the sole writer of its local belief map. The message process stores no map.
 

@@ -96,6 +96,26 @@ static int wait_pull(void *ring, uint32_t *type, uint32_t *team, unsigned char *
 	return 0;
 }
 
+static int pull_subscribe(void *ring, uint32_t *login_type, uint64_t *login_id, uint32_t *team)
+{
+	unsigned char payload[PROTO_MSG_SLOT];
+	struct proto_msg_subscribe sub;
+	uint32_t type = 0;
+	uint32_t got_team = 0;
+	uint32_t length = 0;
+	int rc = wait_pull(ring, &type, &got_team, payload, &length);
+
+	if (rc != 1 || type != PROTO_MSG_TYPE_SUBSCRIBE || length != sizeof sub)
+		return 0;
+	memcpy(&sub, payload, sizeof sub);
+	if (sub.reserved != 0)
+		return 0;
+	*login_type = sub.login_type;
+	*login_id = sub.login_id;
+	*team = got_team;
+	return 1;
+}
+
 static int wait_apply(uint32_t slot, struct belief_map *map)
 {
 	int i;
@@ -141,6 +161,28 @@ int main(void)
 	bus_bind(1, 1, 2, 1, 1);
 	bus_bind(2, 1, 3, 1, 1);
 	bus_bind(3, 1, 4, 1, 0);
+	{
+		int seen2 = 0;
+		int seen3 = 0;
+		int seen4 = 0;
+		int i;
+
+		for (i = 0; i < 3; i++) {
+			uint32_t login_type = 0;
+			uint64_t login_id = 0;
+			uint32_t sub_team = 0;
+
+			expect(pull_subscribe(outbound.mem, &login_type, &login_id, &sub_team) == 1,
+			       "subscribe");
+			if (login_type == 1u && login_id == 2u && sub_team == 1u)
+				seen2++;
+			if (login_type == 1u && login_id == 3u && sub_team == 1u)
+				seen3++;
+			if (login_type == 1u && login_id == 4u && sub_team == 1u)
+				seen4++;
+		}
+		expect(seen2 == 1 && seen3 == 1 && seen4 == 1, "three logins announced once");
+	}
 	expect(bus_publish(0, &win, cells, &obj, 1, &pub, 1, 11, 22) == 0, "publish");
 	sibling = belief_new(20, 20, 7);
 	expect(sibling != NULL, "sibling map");
@@ -207,6 +249,20 @@ int main(void)
 		expect(belief_cells(clear)[4u * 20u + 4u].terrain_id == 0u, "flag clear map");
 	expect(bus_apply(0, NULL, NULL, NULL) == 0, "null belief");
 	bus_unbind(1);
+	{
+		unsigned char junk[PROTO_MSG_SLOT];
+		uint32_t junk_type = 0;
+		uint32_t junk_team = 0;
+		uint32_t junk_n = 0;
+		struct timespec pause;
+
+		pause.tv_sec = 0;
+		pause.tv_nsec = 20000000L;
+		nanosleep(&pause, NULL);
+		expect(proto_msg_pull(outbound.mem, &junk_type, &junk_team, junk, PROTO_MSG_SLOT,
+				      &junk_n) == 0,
+		       "one caste unbind posts nothing");
+	}
 	expect(bus_publish(0, &win, cells, &obj, 1, &pub, 1, 12, 23) == 0, "second publish");
 	if (sibling != NULL)
 		expect(bus_apply(1, sibling, NULL, NULL) == 0, "unbound sibling");
@@ -261,6 +317,15 @@ int main(void)
 		expect(bus_take_chat(0, got, sizeof got, &got_n) == 0, "speaker has no copy");
 		expect(bus_take_chat(3, got, sizeof got, &got_n) == 0, "other login has no copy");
 		bus_bind(4, 2, 9, 1, 0);
+		{
+			uint32_t login_type = 0;
+			uint64_t login_id = 0;
+			uint32_t sub_team = 0;
+
+			expect(pull_subscribe(outbound.mem, &login_type, &login_id, &sub_team) == 1,
+			       "caste subscribe");
+			expect(login_type == 2u && login_id == 9u && sub_team == 1u, "caste team");
+		}
 		dest.dest_type = 0;
 		dest.dest_id = 0;
 		memcpy(back, &dest, sizeof dest);
@@ -337,6 +402,15 @@ int main(void)
 		memcpy(packed, &dest, sizeof dest);
 		memcpy(packed + sizeof dest, rec, rec_n);
 		bus_bind(4, 2, 9, 0, 0);
+		{
+			uint32_t login_type = 0;
+			uint64_t login_id = 0;
+			uint32_t sub_team = 0;
+
+			expect(pull_subscribe(outbound.mem, &login_type, &login_id, &sub_team) == 1,
+			       "caste clear");
+			expect(login_type == 2u && login_id == 9u && sub_team == 0u, "caste team cleared");
+		}
 		bus_note_actor(4, actor);
 		expect(proto_msg_post(inbound.mem, PROTO_MSG_TYPE_DESIRE, 0, packed,
 				      (uint32_t)sizeof dest + rec_n) == 0,
@@ -380,6 +454,20 @@ int main(void)
 		memcpy(packed, &dest, sizeof dest);
 		memcpy(packed + sizeof dest, rec, rec_n);
 		bus_bind(5, 1, account, 0, 0);
+		{
+			unsigned char junk[PROTO_MSG_SLOT];
+			uint32_t junk_type = 0;
+			uint32_t junk_team = 0;
+			uint32_t junk_n = 0;
+			struct timespec pause;
+
+			pause.tv_sec = 0;
+			pause.tv_nsec = 20000000L;
+			nanosleep(&pause, NULL);
+			expect(proto_msg_pull(outbound.mem, &junk_type, &junk_team, junk, PROTO_MSG_SLOT,
+					      &junk_n) == 0,
+			       "team 0 bind posts nothing");
+		}
 		expect(proto_msg_post(inbound.mem, PROTO_MSG_TYPE_INSPECT, 0, packed,
 				      (uint32_t)sizeof dest + rec_n) == 0,
 		       "inspect post");
@@ -440,6 +528,16 @@ int main(void)
 			nanosleep(&pause, NULL);
 		}
 		expect(!saw, "released actor is not given the request");
+	}
+	bus_unbind(0);
+	{
+		uint32_t login_type = 0;
+		uint64_t login_id = 0;
+		uint32_t sub_team = 0;
+
+		expect(pull_subscribe(outbound.mem, &login_type, &login_id, &sub_team) == 1,
+		       "last unbind");
+		expect(login_type == 1u && login_id == 2u && sub_team == 0u, "login cleared");
 	}
 	return failed ? 1 : 0;
 }
