@@ -152,7 +152,7 @@ static void test_frames(void)
 	fill_window(&win, cells, 1, 1, 4, 3, 9, 2, 1);
 	expect(belief_merge(map, &win, cells, PROTO_VIEW6_CELLS, NULL, 0, NULL, 0, 1, 1) == 1,
 	       "seed");
-	expect(belief_encode(map, NULL, &frames, &count) == 0, "full encode");
+	expect(belief_encode(map, NULL, -1, &frames, &count) == 0, "full encode");
 	expect(count == 3, "one frame per row");
 	for (i = 0; i < count; i++) {
 		expect(frames[i].type == (uint16_t)PROTO_VIEW_MAP_IMAGE, "image type");
@@ -172,7 +172,7 @@ static void test_frames(void)
 	req.world_gen = 9;
 	req.watermark = 0;
 	req.have_base = 1;
-	expect(belief_encode(map, &req, &frames, &count) == 0, "delta encode");
+	expect(belief_encode(map, &req, -1, &frames, &count) == 0, "delta encode");
 	expect(count == 1 && frames[0].type == (uint16_t)PROTO_VIEW_MAP_DELTA, "one delta");
 	{
 		struct proto_view_map_delta delta;
@@ -184,7 +184,7 @@ static void test_frames(void)
 	belief_frames_free(frames, count);
 	frames = NULL;
 	req.world_gen = 8;
-	expect(belief_encode(map, &req, &frames, &count) == 0, "mismatch encode");
+	expect(belief_encode(map, &req, -1, &frames, &count) == 0, "mismatch encode");
 	expect(count == 3 && frames[0].type == (uint16_t)PROTO_VIEW_MAP_IMAGE, "full fallback");
 	belief_frames_free(frames, count);
 	frames = NULL;
@@ -261,11 +261,157 @@ static void test_agent_path(void)
 	expect(chdir(saved) == 0, "agent restore");
 }
 
+static int cells_in_box(const struct belief_frame *frame, int32_t x0, int32_t x1, int32_t y0,
+		       int32_t y1)
+{
+	struct proto_view_snapshot snap;
+	const struct proto_map6_cell *got;
+	uint32_t i;
+	size_t need;
+
+	if (frame->nbytes < sizeof snap + sizeof(struct proto_view6_window))
+		return 0;
+	memcpy(&snap, frame->bytes, sizeof snap);
+	need = sizeof snap + sizeof(struct proto_view6_window) +
+	       (size_t)snap.cell_count * sizeof *got;
+	if (frame->nbytes < need)
+		return 0;
+	got = (const struct proto_map6_cell *)(frame->bytes + sizeof snap +
+					       sizeof(struct proto_view6_window));
+	for (i = 0; i < snap.cell_count; i++) {
+		if (got[i].x < x0 || got[i].x >= x1 || got[i].y < y0 || got[i].y >= y1)
+			return 0;
+	}
+	return snap.cell_count > 0;
+}
+
+static void paint_window(struct proto_view6_window *win, struct proto_map6_cell *cells, int32_t cx,
+			 int32_t cy, uint64_t world_gen, uint32_t terrain)
+{
+	int ly;
+	int lx;
+
+	memset(win, 0, sizeof *win);
+	win->origin_x = cx - (int32_t)PROTO_VIEW6_CENTER;
+	win->origin_y = cy - (int32_t)PROTO_VIEW6_CENTER;
+	win->world_gen = world_gen;
+	for (ly = 0; ly < (int)PROTO_VIEW6_SIDE; ly++) {
+		for (lx = 0; lx < (int)PROTO_VIEW6_SIDE; lx++) {
+			struct proto_map6_cell *cell =
+				&cells[(uint32_t)ly * PROTO_VIEW6_SIDE + (uint32_t)lx];
+
+			memset(cell, 0, sizeof *cell);
+			cell->x = win->origin_x + lx;
+			cell->y = win->origin_y + ly;
+			cell->terrain_id = terrain;
+			cell->watermark = 3;
+		}
+	}
+}
+
+static void test_leaves(void)
+{
+	struct belief_map *map;
+	struct proto_view6_window win;
+	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
+	struct proto_view_leaf_grid grid;
+	struct proto_map6_cell got;
+	struct proto_map_object obj;
+	struct belief_frame *frames = NULL;
+	uint32_t count = 0;
+	uint8_t before[PROTO_SCAFFOLD_LEAVES];
+	int sel = 99;
+	int32_t lx = 0;
+	int32_t ly = 0;
+	uint32_t i;
+	int outside = 0;
+
+	expect(sizeof grid == 32u, "grid is 32 bytes");
+	map = belief_leaves_new(200, 4, 42);
+	expect(map != NULL, "leaf map");
+	paint_window(&win, cells, 500, 300, 42, PROTO_TERRAIN_PLAINS);
+	expect(belief_merge(map, &win, cells, PROTO_VIEW6_CELLS, NULL, 0, NULL, 0, 1, 1) == 1,
+	       "interior merge");
+	expect(belief_fill_grid(map, &grid) == 0, "grid");
+	expect(grid.leaves_wide == 4 && grid.side == 200 && grid.leaf_count == 16, "grid shape");
+	expect(grid.world_gen == 42 && grid.reserved == 0, "grid world");
+	expect(grid.live[6] == 1, "leaf 6 live");
+	for (i = 0; i < PROTO_SCAFFOLD_LEAVES; i++) {
+		if (i == 6)
+			continue;
+		expect(grid.live[i] == 0, "only leaf 6");
+	}
+	memcpy(before, grid.live, sizeof before);
+
+	paint_window(&win, cells, 400, 200, 42, 0);
+	expect(belief_merge(map, &win, cells, PROTO_VIEW6_CELLS, NULL, 0, NULL, 0, 2, 2) == 1,
+	       "corner merge");
+	expect(belief_fill_grid(map, &grid) == 0, "grid after corner");
+	expect(grid.live[1] == 1 && grid.live[2] == 1 && grid.live[5] == 1 && grid.live[6] == 1,
+	       "four corner leaves");
+	expect(memcmp(before, grid.live, sizeof before) != 0, "a new leaf emits again");
+	expect(belief_leaf_cell(map, 1, 196, 196, &got) == 0 && got.terrain_id == 0,
+	       "terrain 0 corner is stored");
+
+	paint_window(&win, cells, 0, 0, 42, PROTO_TERRAIN_PLAINS);
+	memset(&obj, 0, sizeof obj);
+	obj.object_id = 9;
+	obj.x = -1;
+	obj.y = 0;
+	obj.designation_id = 30;
+	expect(belief_merge(map, &win, cells, PROTO_VIEW6_CELLS, &obj, 1, NULL, 0, 3, 3) == 1,
+	       "wrap merge");
+	expect(belief_leaf_cell(map, 3, 199, 0, &got) == 0 && got.terrain_id == PROTO_TERRAIN_PLAINS,
+	       "wrapped cell");
+	expect(belief_leaf_object(map, 3, 9, &lx, &ly) == 0 && lx == 199 && ly == 0,
+	       "wrapped object");
+	expect(belief_fill_grid(map, &grid) == 0 && grid.live[0] == 1 && grid.live[3] == 1 &&
+		       grid.live[12] == 1 && grid.live[15] == 1,
+	       "wrapped leaves");
+
+	expect(belief_select_leaf(map, 7, -1, &sel) == 0 && sel == 6, "reserved 7 is leaf 6");
+	expect(belief_select_leaf(map, 1, -1, &sel) == 0 && sel == 0, "reserved 1 is leaf 0");
+	expect(belief_select_leaf(map, 0, -1, &sel) == 0 && sel == -1, "reserved 0 is every leaf");
+	expect(belief_select_leaf(map, PROTO_VIEW_LEAF_BODY, 6, &sel) == 0 && sel == 6, "body leaf");
+	expect(belief_select_leaf(map, PROTO_VIEW_LEAF_BODY, -1, &sel) == 1, "body missing");
+	expect(belief_select_leaf(map, 17, -1, &sel) == -1, "past leaf_count");
+
+	expect(belief_encode(map, NULL, 6, &frames, &count) == 0, "encode leaf 6");
+	expect(count == 200u, "one frame per row");
+	for (i = 0; i < count; i++)
+		expect(cells_in_box(&frames[i], 400, 600, 200, 400), "leaf 6 only");
+	belief_frames_free(frames, count);
+	frames = NULL;
+	expect(belief_encode(map, NULL, 4, &frames, &count) == 0 && count == 0, "absent leaf 4");
+	belief_frames_free(frames, count);
+	frames = NULL;
+	expect(belief_encode(map, NULL, -1, &frames, &count) == 0 && count > 200u, "every live leaf");
+	for (i = 0; i < count; i++) {
+		struct proto_view_snapshot snap;
+		const struct proto_map6_cell *one;
+		uint32_t c;
+
+		if (frames[i].nbytes < sizeof snap + sizeof(struct proto_view6_window))
+			continue;
+		memcpy(&snap, frames[i].bytes, sizeof snap);
+		one = (const struct proto_map6_cell *)(frames[i].bytes + sizeof snap +
+						       sizeof(struct proto_view6_window));
+		for (c = 0; c < snap.cell_count; c++) {
+			if (one[c].x < 400)
+				outside = 1;
+		}
+	}
+	expect(outside, "the whole image includes another leaf");
+	belief_frames_free(frames, count);
+	belief_free(map);
+}
+
 int main(void)
 {
 	test_merge_and_file();
 	test_frames();
 	test_agent_path();
+	test_leaves();
 	if (failed) {
 		fprintf(stderr, "belief_test failed\n");
 		return 1;

@@ -48,11 +48,21 @@ int scaffold_copy_leaf(const void *base, size_t base_n, uint32_t index, int full
 int scaffold_find_actor(const void *base, size_t base_n, uint64_t actor, int caste,
 			uint32_t *leaf, int32_t *world_x, int32_t *world_y);
 
-/* 9×9 centered at world (cx, cy). Cells outside the world, or whose
- * leaf is absent, are terrain 0 and watermark 0. Output coordinates
- * are world coordinates. A crossing window is assembled from the
- * present leaves it touches. ruleset6_extract_viewport is not used:
- * its coordinates are local to one image.
+/* 1 when (x+dx, y+dy), wrapped onto the world, is another leaf and
+ * that local cell can take a body. Water and mountain refuse. A
+ * positioned object on the cell refuses. A carried object leaves
+ * the cell open. A step that stays on src returns 0. dx and dy are
+ * one cardinal step.
+ */
+int scaffold_cross_enterable(const void *base, size_t base_n, int32_t x, int32_t y,
+			     int32_t dx, int32_t dy, uint32_t src);
+
+/* 9×9 centered at world (cx, cy). A coordinate past the world edge
+ * is sampled from the leaf that owns it after wrapping onto
+ * 0 .. side*leaves_wide-1. The cell x,y on the wire stay
+ * origin+slot, which may be negative or past the world. An absent
+ * leaf is terrain 0 and watermark 0. ruleset6_extract_viewport is
+ * not used: its coordinates are local to one image.
  */
 int scaffold_stitch(const void *base, size_t base_n, int32_t cx, int32_t cy,
 		    struct proto_view6_window *win, struct proto_map6_cell *cells);

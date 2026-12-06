@@ -53,6 +53,33 @@ static void fill_leaf(unsigned char *base, uint32_t index, uint32_t terrain, int
 	}
 }
 
+static void set_terrain(unsigned char *base, uint32_t index, int32_t lx, int32_t ly,
+			uint32_t terrain)
+{
+	struct proto_scaffold_mem_hdr *hdr = (struct proto_scaffold_mem_hdr *)base;
+	unsigned char *img = proto_scaffold_image(base, index, 0);
+	struct proto_map6_chunk *chunk = (struct proto_map6_chunk *)img;
+	struct proto_map6_cell *cells = (struct proto_map6_cell *)(chunk + 1);
+
+	cells[(uint32_t)ly * hdr->side + (uint32_t)lx].terrain_id = terrain;
+}
+
+static void plant_body(unsigned char *base, uint32_t index, int32_t lx, int32_t ly,
+		       uint32_t flags)
+{
+	unsigned char *img = proto_scaffold_image(base, index, 0);
+	struct proto_map6_chunk *chunk = (struct proto_map6_chunk *)img;
+	struct proto_map6_cell *cells = (struct proto_map6_cell *)(chunk + 1);
+	struct proto_map_object *obj = (struct proto_map_object *)(cells + chunk->cell_count);
+
+	memset(obj, 0, sizeof *obj);
+	obj->object_id = 99;
+	obj->x = lx;
+	obj->y = ly;
+	obj->flags = flags;
+	chunk->object_count = 1;
+}
+
 static const struct proto_map6_cell *at(const struct proto_map6_cell *cells, int32_t x,
 					int32_t y, int32_t ox, int32_t oy)
 {
@@ -76,8 +103,7 @@ int main(void)
 	image_n = sizeof(struct proto_map6_chunk) +
 		  (size_t)200u * 200u * sizeof(struct proto_map6_cell);
 	stride = proto_scaffold_stride(image_n);
-	bytes = (size_t)proto_scaffold_images_off() +
-		((size_t)6u * PROTO_SCAFFOLD_COPIES + 1u) * stride;
+	bytes = proto_scaffold_mem_bytes(stride);
 	base = calloc(1, bytes);
 	expect(base != NULL, "scaffold bytes");
 	if (base == NULL)
@@ -100,8 +126,10 @@ int main(void)
 	fill_leaf(base, 0, 77, 0);
 	fill_leaf(base, 1, 11, 1);
 	fill_leaf(base, 2, 12, 1);
+	fill_leaf(base, 3, 13, 1);
 	fill_leaf(base, 5, 15, 1);
 	fill_leaf(base, 6, 16, 1);
+	fill_leaf(base, 15, 19, 1);
 
 	expect(scaffold_stitch(base, bytes, 400, 200, &win, cells) == 0, "stitch");
 	ox = win.origin_x;
@@ -146,17 +174,55 @@ int main(void)
 	}
 
 	/* Center (4, 4) sits in absent leaf 0. The planted terrain
-	 * must not leak. Outside 0..799 is also empty.
+	 * must not leak. The window stays inside leaf 0.
 	 */
 	expect(scaffold_stitch(base, bytes, 4, 4, &win, cells) == 0, "absent window");
 	expect(win.origin_x == 0 && win.origin_y == 0, "absent origin");
 	for (i = 0; i < PROTO_VIEW6_CELLS; i++) {
 		expect(cells[i].terrain_id == 0 && cells[i].watermark == 0, "absent leaf is empty");
 	}
+	/* (0, 0) hangs off the world. The wire coordinate stays
+	 * negative. Terrain comes from the wrapped leaf.
+	 */
 	expect(scaffold_stitch(base, bytes, 0, 0, &win, cells) == 0, "edge window");
 	c = at(cells, -1, -1, win.origin_x, win.origin_y);
-	expect(c->x == -1 && c->y == -1 && c->terrain_id == 0 && c->watermark == 0,
-	       "outside world");
+	expect(c->x == -1 && c->y == -1 && c->terrain_id == 19 && c->flags == 199 &&
+		       c->watermark == 1015,
+	       "wrapped corner");
+	c = at(cells, -1, 0, win.origin_x, win.origin_y);
+	expect(c->x == -1 && c->y == 0 && c->terrain_id == 13 && c->flags == 199 &&
+		       c->watermark == 1003,
+	       "wrapped west");
+
+	/* Spawn cell (400, 200) is local (0, 0) of leaf 6. South and
+	 * west leave the leaf. North and east stay on it.
+	 */
+	set_terrain(base, 2, 0, 199, PROTO_TERRAIN_COAST);
+	expect(scaffold_cross_enterable(base, bytes, 400, 200, 0, -1, 6) == 1, "south coast");
+	set_terrain(base, 2, 0, 199, PROTO_TERRAIN_WATER);
+	expect(scaffold_cross_enterable(base, bytes, 400, 200, 0, -1, 6) == 0, "south water");
+	set_terrain(base, 2, 0, 199, PROTO_TERRAIN_MOUNTAIN);
+	expect(scaffold_cross_enterable(base, bytes, 400, 200, 0, -1, 6) == 0, "south mountain");
+	set_terrain(base, 2, 0, 199, 0);
+	expect(scaffold_cross_enterable(base, bytes, 400, 200, 0, -1, 6) == 1, "south unseen");
+	set_terrain(base, 2, 0, 199, PROTO_TERRAIN_PLAINS);
+	plant_body(base, 2, 0, 199, 0);
+	expect(scaffold_cross_enterable(base, bytes, 400, 200, 0, -1, 6) == 0, "south occupied");
+	plant_body(base, 2, 0, 199, PROTO_OBJECT_CARRIED);
+	expect(scaffold_cross_enterable(base, bytes, 400, 200, 0, -1, 6) == 1, "south carried");
+	{
+		unsigned char *img = proto_scaffold_image(base, 2, 0);
+		struct proto_map6_chunk *chunk = (struct proto_map6_chunk *)img;
+
+		chunk->object_count = 0;
+	}
+	expect(scaffold_cross_enterable(base, bytes, 400, 200, -1, 0, 6) == 1, "west leaf");
+	expect(scaffold_cross_enterable(base, bytes, 400, 200, 0, 1, 6) == 0, "north stays");
+	expect(scaffold_cross_enterable(base, bytes, 400, 200, 1, 0, 6) == 0, "east stays");
+	expect(scaffold_cross_enterable(base, bytes, 400, 200, 1, 1, 6) == 0, "diagonal");
+	expect(scaffold_cross_enterable(base, bytes, 0, 200, -1, 0, 4) == 0, "west wrap absent");
+	fill_leaf(base, 7, PROTO_TERRAIN_PLAINS, 1);
+	expect(scaffold_cross_enterable(base, bytes, 0, 200, -1, 0, 4) == 1, "west wrap plains");
 
 	free(base);
 	if (failed != 0) {

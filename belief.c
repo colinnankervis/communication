@@ -769,11 +769,50 @@ static int leaf_file(const struct belief_map *map, uint32_t index, char *out, si
 	return 0;
 }
 
+static int32_t wrap_axis(int32_t v, int32_t world)
+{
+	if (world <= 0)
+		return v;
+	v %= world;
+	if (v < 0)
+		v += world;
+	return v;
+}
+
 static int on_scaffold(const struct belief_map *map, int32_t x, int32_t y)
 {
 	int32_t world = (int32_t)map->side * (int32_t)map->leaves_wide;
 
 	return x >= 0 && y >= 0 && x < world && y < world;
+}
+
+/* 1 when some alias of v sits in [origin, origin+9). *slot is that alias. */
+static int axis_in_window(int32_t v, int32_t origin, int32_t world, int32_t *slot)
+{
+	int32_t cand[3];
+	int i;
+
+	cand[0] = v;
+	cand[1] = v - world;
+	cand[2] = v + world;
+	for (i = 0; i < 3; i++) {
+		if (cand[i] < origin || cand[i] >= origin + (int32_t)PROTO_VIEW6_SIDE)
+			continue;
+		if (slot != NULL)
+			*slot = cand[i];
+		return 1;
+	}
+	return 0;
+}
+
+/* A wrapped window still owns the cells whose unwrapped slot is inside it. */
+static int in_window_torus(const struct belief_map *map, int32_t x, int32_t y,
+			   const struct proto_view6_window *win)
+{
+	int32_t world = (int32_t)map->side * (int32_t)map->leaves_wide;
+
+	return axis_in_window(x, win->origin_x, world, NULL) &&
+	       axis_in_window(y, win->origin_y, world, NULL);
 }
 
 static int leaf_of_world(const struct belief_map *map, int32_t x, int32_t y, int32_t *local_x,
@@ -940,12 +979,18 @@ static int merge_leaves(struct belief_map *map, const struct proto_view6_window 
 		struct proto_map6_cell *dst;
 		int32_t lx = 0;
 		int32_t ly = 0;
-		int idx;
+		int idx = -1;
 		int created;
 
-		if (!on_scaffold(map, cells[i].x, cells[i].y))
-			continue;
-		idx = leaf_of_world(map, cells[i].x, cells[i].y, &lx, &ly);
+		{
+			int32_t world = (int32_t)map->side * (int32_t)map->leaves_wide;
+			int32_t wx = wrap_axis(cells[i].x, world);
+			int32_t wy = wrap_axis(cells[i].y, world);
+
+			if (!on_scaffold(map, wx, wy))
+				continue;
+			idx = leaf_of_world(map, wx, wy, &lx, &ly);
+		}
 		if (idx < 0)
 			continue;
 		created = ensure_leaf(map, (uint32_t)idx);
@@ -979,7 +1024,7 @@ static int merge_leaves(struct belief_map *map, const struct proto_view6_window 
 			int32_t wx = leaf->objects[o].x + ox;
 			int32_t wy = leaf->objects[o].y + oy;
 
-			if (!in_window(wx, wy, win) ||
+			if (!in_window_torus(map, wx, wy, win) ||
 			    id_in_list(objs, nobjs, leaf->objects[o].object_id)) {
 				o++;
 				continue;
@@ -994,15 +1039,22 @@ static int merge_leaves(struct belief_map *map, const struct proto_view6_window 
 		struct belief_leaf *leaf;
 		int32_t lx = 0;
 		int32_t ly = 0;
-		int idx;
+		int idx = -1;
 		int slot;
 		uint32_t old_leaf = 0;
 		uint32_t old_slot = 0;
 		int created;
 
-		if (!in_window(objs[i].x, objs[i].y, win) || !on_scaffold(map, objs[i].x, objs[i].y))
-			continue;
-		idx = leaf_of_world(map, objs[i].x, objs[i].y, &lx, &ly);
+		{
+			int32_t world = (int32_t)map->side * (int32_t)map->leaves_wide;
+			int32_t wx = wrap_axis(objs[i].x, world);
+			int32_t wy = wrap_axis(objs[i].y, world);
+
+			if (!in_window_torus(map, objs[i].x, objs[i].y, win) ||
+			    !on_scaffold(map, wx, wy))
+				continue;
+			idx = leaf_of_world(map, wx, wy, &lx, &ly);
+		}
 		if (idx < 0)
 			continue;
 		created = ensure_leaf(map, (uint32_t)idx);
@@ -1427,8 +1479,13 @@ static int encode_leaf_row(const struct belief_map *map, uint32_t index, uint32_
 	return 0;
 }
 
-static int encode_leaves_full(const struct belief_map *map, struct belief_frame **frames,
-			      uint32_t *count)
+static int leaf_wanted(int leaf_sel, uint32_t index)
+{
+	return leaf_sel < 0 || (uint32_t)leaf_sel == index;
+}
+
+static int encode_leaves_full(const struct belief_map *map, int leaf_sel,
+			      struct belief_frame **frames, uint32_t *count)
 {
 	uint32_t cap = 0;
 	uint32_t total = 0;
@@ -1438,7 +1495,7 @@ static int encode_leaves_full(const struct belief_map *map, struct belief_frame 
 
 	slices = ((uint32_t)map->side + PROTO_VIEW_MAX_CELLS - 1u) / PROTO_VIEW_MAX_CELLS;
 	for (index = 0; index < map->leaf_count; index++) {
-		if (map->leaves[index].live)
+		if (leaf_wanted(leaf_sel, index) && map->leaves[index].live)
 			total += (uint32_t)map->side * slices;
 	}
 	*frames = NULL;
@@ -1446,7 +1503,7 @@ static int encode_leaves_full(const struct belief_map *map, struct belief_frame 
 	for (index = 0; index < map->leaf_count; index++) {
 		uint32_t y;
 
-		if (!map->leaves[index].live)
+		if (!leaf_wanted(leaf_sel, index) || !map->leaves[index].live)
 			continue;
 		for (y = 0; y < map->side; y++) {
 			uint32_t x0;
@@ -1517,7 +1574,7 @@ static int append_leaf_object_op(uint8_t *ops, uint32_t *at, uint32_t *op_count,
 }
 
 /* 1 when a leaf's ops do not fit and the caller should send slices. */
-static int encode_leaves_delta(const struct belief_map *map, uint64_t base,
+static int encode_leaves_delta(const struct belief_map *map, uint64_t base, int leaf_sel,
 			       struct belief_frame **frames, uint32_t *count)
 {
 	uint32_t cap = 0;
@@ -1539,7 +1596,7 @@ static int encode_leaves_delta(const struct belief_map *map, uint64_t base,
 		struct proto_view6_window win;
 		int newer = 0;
 
-		if (!leaf->live || leaf->cells == NULL)
+		if (!leaf_wanted(leaf_sel, index) || !leaf->live || leaf->cells == NULL)
 			continue;
 		cells_n = (uint32_t)map->side * (uint32_t)map->side;
 		leaf_origin(map, index, &ox, &oy);
@@ -1598,7 +1655,7 @@ static int encode_leaves_delta(const struct belief_map *map, uint64_t base,
 		uint32_t newer_leaves = 0;
 		uint32_t seen = 0;
 
-		if (!leaf->live || leaf->cells == NULL)
+		if (!leaf_wanted(leaf_sel, index) || !leaf->live || leaf->cells == NULL)
 			continue;
 		cells_n = (uint32_t)map->side * (uint32_t)map->side;
 		leaf_origin(map, index, &ox, &oy);
@@ -1638,7 +1695,7 @@ static int encode_leaves_delta(const struct belief_map *map, uint64_t base,
 			uint32_t cells_n;
 			int newer = 0;
 
-			if (!leaf->live || leaf->cells == NULL)
+			if (!leaf_wanted(leaf_sel, index) || !leaf->live || leaf->cells == NULL)
 				continue;
 			cells_n = (uint32_t)map->side * (uint32_t)map->side;
 			for (i = 0; i < cells_n; i++) {
@@ -1679,7 +1736,7 @@ static int encode_leaves_delta(const struct belief_map *map, uint64_t base,
 			struct proto_view6_window win;
 			int newer = 0;
 
-			if (!leaf->live || leaf->cells == NULL)
+			if (!leaf_wanted(leaf_sel, index) || !leaf->live || leaf->cells == NULL)
 				continue;
 			cells_n = (uint32_t)map->side * (uint32_t)map->side;
 			leaf_origin(map, index, &ox, &oy);
@@ -1738,14 +1795,16 @@ static int encode_leaves_delta(const struct belief_map *map, uint64_t base,
 }
 
 static int encode_leaves(const struct belief_map *map, const struct proto_view_map_request *req,
-			 struct belief_frame **out, uint32_t *count)
+			 int leaf_sel, struct belief_frame **out, uint32_t *count)
 {
 	int delta;
 
 	*out = NULL;
 	*count = 0;
+	if (leaf_sel >= (int)map->leaf_count)
+		return -1;
 	if (req != NULL && req->have_base == 1u && req->world_gen == map->world_gen) {
-		delta = encode_leaves_delta(map, req->watermark, out, count);
+		delta = encode_leaves_delta(map, req->watermark, leaf_sel, out, count);
 		if (delta == 0)
 			return 0;
 		if (delta < 0)
@@ -1754,7 +1813,7 @@ static int encode_leaves(const struct belief_map *map, const struct proto_view_m
 		*out = NULL;
 		*count = 0;
 	}
-	return encode_leaves_full(map, out, count);
+	return encode_leaves_full(map, leaf_sel, out, count);
 }
 
 static int encode_leaves_window(const struct belief_map *map, const struct proto_view6_window *win,
@@ -1779,10 +1838,13 @@ static int encode_leaves_window(const struct belief_map *map, const struct proto
 			int idx;
 			int32_t lx = 0;
 			int32_t ly = 0;
+			int32_t world = (int32_t)map->side * (int32_t)map->leaves_wide;
+			int32_t wx = wrap_axis(x, world);
+			int32_t wy = wrap_axis(y, world);
 			struct proto_map6_cell cell;
 			const struct belief_leaf *leaf;
 
-			idx = leaf_of_world(map, x, y, &lx, &ly);
+			idx = leaf_of_world(map, wx, wy, &lx, &ly);
 			if (idx < 0 || !map->leaves[idx].live || map->leaves[idx].cells == NULL)
 				continue;
 			leaf = &map->leaves[idx];
@@ -1805,10 +1867,21 @@ static int encode_leaves_window(const struct belief_map *map, const struct proto
 		for (o = 0; o < leaf->object_count; o++) {
 			int32_t wx = leaf->objects[o].x + ox;
 			int32_t wy = leaf->objects[o].y + oy;
+			int32_t world = (int32_t)map->side * (int32_t)map->leaves_wide;
+			int32_t sx = 0;
+			int32_t sy = 0;
+			int32_t emit_ox;
+			int32_t emit_oy;
 
-			if (!in_window(wx, wy, win))
+			if (!in_window_torus(map, wx, wy, win))
 				continue;
-			if (append_leaf_object_op(objs, &obj_at, &obj_ops, leaf, o, ox, oy) != 0) {
+			if (!axis_in_window(wx, win->origin_x, world, &sx) ||
+			    !axis_in_window(wy, win->origin_y, world, &sy))
+				continue;
+			emit_ox = ox + (sx - wx);
+			emit_oy = oy + (sy - wy);
+			if (append_leaf_object_op(objs, &obj_at, &obj_ops, leaf, o, emit_ox,
+						  emit_oy) != 0) {
 				belief_frames_free(*frames, *count);
 				*frames = NULL;
 				*count = 0;
@@ -2516,15 +2589,97 @@ int belief_encode_window(const struct belief_map *map, const struct proto_view6_
 	return 0;
 }
 
+int belief_select_leaf(const struct belief_map *map, uint32_t reserved, int body_leaf,
+		       int *leaf_sel)
+{
+	if (leaf_sel == NULL)
+		return -1;
+	if (reserved == 0u) {
+		*leaf_sel = -1;
+		return 0;
+	}
+	if (map == NULL || !map->leaf_mode || map->leaf_count == 0)
+		return -1;
+	if (reserved == PROTO_VIEW_LEAF_BODY) {
+		if (body_leaf < 0 || (uint32_t)body_leaf >= map->leaf_count)
+			return 1;
+		*leaf_sel = body_leaf;
+		return 0;
+	}
+	if (reserved >= 1u && reserved <= map->leaf_count) {
+		*leaf_sel = (int)reserved - 1;
+		return 0;
+	}
+	return -1;
+}
+
+int belief_fill_grid(const struct belief_map *map, struct proto_view_leaf_grid *out)
+{
+	uint32_t i;
+
+	if (map == NULL || out == NULL || !map->leaf_mode)
+		return -1;
+	memset(out, 0, sizeof *out);
+	out->leaves_wide = map->leaves_wide;
+	out->side = map->side;
+	if (map->leaf_count > PROTO_SCAFFOLD_LEAVES)
+		return -1;
+	out->leaf_count = (uint16_t)map->leaf_count;
+	out->world_gen = map->world_gen;
+	for (i = 0; i < map->leaf_count; i++)
+		out->live[i] = map->leaves[i].live ? 1u : 0u;
+	return 0;
+}
+
+int belief_leaf_cell(const struct belief_map *map, uint32_t index, int32_t local_x,
+		     int32_t local_y, struct proto_map6_cell *out)
+{
+	const struct belief_leaf *leaf;
+
+	if (map == NULL || !map->leaf_mode || out == NULL || index >= map->leaf_count)
+		return -1;
+	leaf = &map->leaves[index];
+	if (!leaf->live || leaf->cells == NULL)
+		return -1;
+	if (local_x < 0 || local_y < 0 || (uint32_t)local_x >= map->side ||
+	    (uint32_t)local_y >= map->side)
+		return -1;
+	*out = leaf->cells[(uint32_t)local_y * map->side + (uint32_t)local_x];
+	return 0;
+}
+
+int belief_leaf_object(const struct belief_map *map, uint32_t index, uint64_t object_id,
+		       int32_t *local_x, int32_t *local_y)
+{
+	const struct belief_leaf *leaf;
+	int slot;
+
+	if (map == NULL || !map->leaf_mode || index >= map->leaf_count)
+		return -1;
+	leaf = &map->leaves[index];
+	if (!leaf->live)
+		return -1;
+	slot = find_in_leaf(leaf, object_id);
+	if (slot < 0)
+		return -1;
+	if (local_x != NULL)
+		*local_x = leaf->objects[slot].x;
+	if (local_y != NULL)
+		*local_y = leaf->objects[slot].y;
+	return 0;
+}
+
 int belief_encode(const struct belief_map *map, const struct proto_view_map_request *req,
-		  struct belief_frame **out, uint32_t *count)
+		  int leaf_sel, struct belief_frame **out, uint32_t *count)
 {
 	int delta;
 
 	if (map == NULL || out == NULL || count == NULL)
 		return -1;
 	if (map->leaf_mode)
-		return encode_leaves(map, req, out, count);
+		return encode_leaves(map, req, leaf_sel, out, count);
+	if (leaf_sel >= 0)
+		return -1;
 	*out = NULL;
 	*count = 0;
 	if (req != NULL && req->have_base == 1u && req->world_gen == map->world_gen) {
