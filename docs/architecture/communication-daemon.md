@@ -18,9 +18,10 @@ master allocated. They do not talk to each other by socket.
 Spawn
 -----
 
-`--control-fd` is the control region, fd 4. This version passes one
-`--map-fd`, the map memfd on fd 5, because the listener is fd 6.
-`--supervisor-fd` is the unix socket back to the master, fd 3.
+`--control-fd` is the control region, fd 4. `--queue-fd` is the
+queue slab on fd 9. `--scaffold-fd` is the scaffold memfd on fd 16.
+The listener is fd 6. `--map-fd` is not a flag. `--supervisor-fd`
+is the unix socket back to the master, fd 3.
 `--config` is the game config. This daemon reads `ruleset_name`,
 `flush`, and `root_store_location` from it. The parent sets this
 process's working directory to `<game>/comm` before it runs.
@@ -46,25 +47,45 @@ line-buffered, so those lines reach the log as they are written.
 Shared memory
 -------------
 
-It maps the map memfd read-only and the control memfd read-write.
-It acquire-loads the ready word and starts no connection thread
-before that word is visible. The simulation is the initializer.
-This daemon does not initialize the locks.
+It maps the control memfd read-write. It acquire-loads the ready
+word and starts no connection thread before that word is visible.
+The simulation is the initializer. This daemon does not initialize
+the locks.
 
-It caches a view for each player from the map. It receives actions
-and queues them on that player's session for the simulation's
-world thread. It does not own the map or the game loop. Connection
-threads do not share a session mutex and do not take the map lock.
+When that region says ready and `map_count` is 1, fd 16 and fd 9
+are required. Fd 16 is mapped read-only for `map[0].nbytes` bytes.
+That length is the scaffold. `map[0].front_offset` stays 0 and is
+not a cursor. This process does not take `map[0]`'s rwlock. Fd 9
+is the queue slab. Its size is the file size from `fstat`, and the
+mapping is read-write. `map_count` 0 maps neither file. `map_count`
+above 1 is a bad region.
+
+It stitches a 9×9 for each actor from the present leaves that
+window touches. A cell whose leaf is absent, or whose world
+coordinate is outside the scaffold, is terrain 0 and watermark 0.
+Cells in a leaf image are leaf-local. The wire record is still one
+origin and 81 cells. Preview bytes are not sent and are not stored
+in belief. It receives actions and queues them on the leaf that
+publishes the actor, under that leaf's mutex, then wakes the worker
+named by the leaf's owner. An ENTER with no coordinates
+(`spawn_len` 0, or no annex) is posted on leaf 6. CLAIM and LEAVE
+with no published cell use leaf 0. An ENTER that carries coordinates
+uses the actor's published leaf. The ENTER annex, the capability annex, and the scan
+text stay on the session. The leaf queue's `session_id` is the
+control-region session index. `actor_id` stays on the slot.
+`reserved1` stays the annex index, or the owner account for
+SPAWNUNIT and CLAIM. It does not own the map or the game loop.
+Connection threads do not share a session mutex and do not take
+the map lock.
 
 This version does not add a map after startup. There is no map
 daemon and no lock daemon.
 
-The unbuilt scaffold maps fd 16 read-only and fd 9 read-write.
-Fd 5 is not used. The session thread computes the leaf from the
-actor's published cell and enqueues on that leaf's queue. It
-reads the owner id only to wake that worker. Neighbor leaves are
-read-only and are not enqueued. A wrong-leaf status is resent on
-the new leaf and is not a view result. The layout is
+A command that reached a leaf the actor has already left is not a
+view result. There is no `PROTO_RESULT_*` for that case. After that
+leaf publishes (its sequence advances and is even), a posted seq
+with no `PROTO_RESULT_OK` whose published cell names another leaf
+is resent there. An OK result is not resent. The layout is
 `protocol/docs/architecture/scaffold.md`. The belief files are
 `map6.md`.
 

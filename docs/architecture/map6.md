@@ -2,7 +2,7 @@
 
 ## Viewport (Phase 1, built)
 
-Extract centered 9×9 (actor at local (4,4)). A carried player or agent is centered on the positioned holder, walking out through a holder that has no cell. The wire object list and the name table omit that carried record. Origin may be negative. Cells outside the world are empty (terrain_id 0). Carry origin/offset, publisher tag, world_gen, per-cell watermarks. Viewport-only remains a supported consumption mode.
+Extract centered 9×9 (actor at local (4,4) of the window). The session thread stitches that window from the present leaves it touches. A window that crosses leaves is assembled from those leaves, up to four. Cells in a leaf image are leaf-local. World is local plus the leaf origin `(lx * side, ly * side)`. `ruleset6_extract_viewport` is not called with world coordinates against a leaf image. A carried player or agent is centered on the positioned holder, walking out through a holder that has no cell. The wire object list and the name table omit that carried record. Origin may be negative. A cell whose leaf is absent, or whose world coordinate is outside the scaffold, is terrain 0 and watermark 0. The wire record stays one origin and 81 cells. Preview bytes are not sent. Carry origin/offset, publisher tag, world_gen, per-cell watermarks. Viewport-only remains a supported consumption mode. Fd 16 is the read-only scaffold and fd 9 is the read-write queue slab, required when the control region is ready and `map_count` is 1.
 
 ## Local belief maps (Phase 2, built)
 
@@ -12,33 +12,28 @@ The flag is `belief_map` on `player_profile` or `agent_profile`, read with the d
 
 Flag set and ruleset6: the map matches the published world. Every cell starts at terrain_id 0 and watermark 0. `world_gen` is copied from the published image. The per-cell watermark is `sim_tick`.
 
-The file, when `flush=on` and the directory name can be a path, is
+The store, when `flush=on` and the directory name can be a path, is one 200×200 image per seen leaf. `<name>` is the basename of `root_store_location` with one trailing `.str` removed. There is no extra `leaf/` directory.
 
-- `<cwd>/players/<core.users.username>/<basename>`
-- `<cwd>/agents/<agent_profile.agent_name>/<caste.display_name>/<basename>`
+- `<cwd>/players/<core.users.username>/<name>/<leaf>.str`
+- `<cwd>/agents/<agent_profile.agent_name>/<caste.display_name>/<name>/<leaf>.str`
 
-The parent sets cwd to `<game>/comm`. `<basename>` is the last path component of `root_store_location`. That value already includes `.str` when the sample config does, so this process does not append a suffix. A player directory is `core.users.username` on every login, including when `player_profile.display_name` is set. HELLO still sends that display name. This process does not follow a display-name change. The agent directory is `agent_profile.agent_name`. The caste directory is `caste.display_name`, stored as `CONCAT(caste_type, '-', ordinal)`, for example `harvest-1`. Each instantiated caste has its own file. A memory load, `caste_id` 0, stays in RAM. A name that cannot be a path, a missing username, `flush=off`, a missing `flush` key, or a missing `root_store_location` stays in RAM. The value `objects` is not a write mode.
+`<leaf>` is the leaf index. The parent sets cwd to `<game>/comm`. A player directory is `core.users.username` on every login, including when `player_profile.display_name` is set. HELLO still sends that display name. This process does not follow a display-name change. The agent directory is `agent_profile.agent_name`. The caste directory is `caste.display_name`, stored as `CONCAT(caste_type, '-', ordinal)`, for example `harvest-1`. Each instantiated caste has its own directory. A memory load, `caste_id` 0, stays in RAM. A name that cannot be a path, a missing username, `flush=off`, a missing `flush` key, or a missing `root_store_location` stays in RAM and creates nothing. The value `objects` is not a write mode. A clear flag allocates no belief image and writes no belief file. The 9×9 is the whole view.
 
-A missing file is created empty (temp, fsync, rename). A short or bad file is replaced with the empty image. A write error is logged and the session keeps the RAM image and the 9×9 path.
+A missing leaf file is created empty (temp, fsync, rename, parent fsync) when that leaf is first written. A short or bad file is replaced with the empty image. A write error is logged and the session keeps the RAM image and the 9×9 path. `flush=off` keeps the set in RAM.
 
-Every 9×9 built for an actor of this login is merged by world coordinate, then sent unchanged on the actor channel. Cells outside the world are not stored. An object inside the window is inserted or updated. A remembered object inside the window that this viewport does not show is dropped. Objects outside the window stay. Affordances and cargo are not stored. A window `world_gen` that differs resets the image, then the merge continues. `flush=on` writes after a generation whose merge changed the image, and again when the session ends.
+Every 9×9 built for an actor of this login is merged by world coordinate into the leaves the window touches. Stored cells are local: the leaf origin is subtracted. Cells outside the world are not stored. An object inside the window is inserted or updated on the leaf that contains its world cell. A remembered object inside the window that this viewport does not show is dropped. Objects outside the window stay. Affordances and cargo are not stored. A window `world_gen` that differs resets the leaf set, then the merge continues. `flush=on` writes each leaf the merge changed, and again when the session ends.
 
-A system-channel request (`PROTO_VIEW_MAP_REQUEST`, no actor_id) is answered from this image. Each frame is one slice of at most `PROTO_VIEW_MAX_CELLS` cells, with that slice's origin. `PROTO_VIEW_MORE` is set on every frame except the last. Objects travel with the slice that contains them. A request that names the current `world_gen` and a base watermark is one delta of newer cells and objects, or the chunked image when the ops would pass `PROTO_DELTA_MAX` or the base does not match. A clear flag consumes a well-formed request and sends no frames.
+A system-channel request (`PROTO_VIEW_MAP_REQUEST`, no actor_id) is answered from the seen leaves. Each frame is one slice of one leaf, at most `PROTO_VIEW_MAX_CELLS` cells, with that slice's world origin. The union does not have to be a filled rectangle from (0,0). `PROTO_VIEW_MORE` is set on every frame except the last. Objects travel with the slice that contains them, in world coordinates. A request that names the current `world_gen` and a base watermark is one delta of newer cells and objects, or the chunked leaf slices when the ops would pass `PROTO_DELTA_MAX` or the base does not match. A clear flag consumes a well-formed request and sends no frames.
 
 The team-membership SELECT runs at login for both flag values and reads `team.name` with the id.
 
-## Scaffold belief (unbuilt)
+## Scaffold belief (built)
 
-The built belief image stays one file the size of the published world. The scaffold phase stores the leaves this login has seen. Each seen leaf is one 200×200 image. A leaf never merged has no file and no RAM image.
+Fd 16 is the scaffold, mapped read-only after ready. Fd 9 is the queue slab, mapped read-write. The size of fd 9 is the file size. `map[0].nbytes` is the scaffold length. The belief set is the leaves this login has seen. Each seen leaf is one `side`×`side` image (200×200 in this fixture). A leaf never merged has no file and no RAM image. The paths are the ones in the section above. `<name>` does not include `.str`.
 
-The directory name is the basename Phase 2 uses as the single file name, including `.str` when `root_store_location` has that suffix. The leaf file is `<leaf>.str` under it:
+`flush=off`, a missing key, or a name that cannot be a path stays in RAM and creates nothing. `flush=on` writes each leaf the merge changed, temp then `fsync` then rename, and fsyncs the parent directory. It writes again when the session ends. A leaf the simulation later punches stays in this set.
 
-- `<cwd>/players/<core.users.username>/<basename>/<leaf>.str`
-- `<cwd>/agents/<agent_profile.agent_name>/<caste.display_name>/<basename>/<leaf>.str`
-
-`<leaf>` is the leaf index. `flush=off`, a missing key, or a name that cannot be a path stays in RAM and creates nothing. `flush=on` writes each leaf the merge changed, temp then `fsync` then rename, and writes again when the session ends. A leaf the simulation later punches stays in this set.
-
-The session thread stitches the 9×9 from the present leaves the window touches, then merges by world coordinate into those leaf images. The wire snapshot is still that 9×9. A map request is answered from the leaf set in slices with world origins. A window `world_gen` that differs resets the leaf set. Team fan-out still sends the viewport. Message still stores no map. The descriptors and the leaf index are `protocol/docs/architecture/scaffold.md`.
+The session thread stitches the 9×9 from the present leaves the window touches, then merges by world coordinate into those leaf images. The wire snapshot is still that 9×9. A map request is answered from the leaf set in slices with world origins, one leaf or one slice of a leaf. A window `world_gen` that differs resets the leaf set. Team fan-out still sends the viewport. Message still stores no map. The descriptors and the leaf index are `protocol/docs/architecture/scaffold.md`.
 
 ## Phase 3 pub/sub (built)
 
