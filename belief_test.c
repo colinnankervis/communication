@@ -406,12 +406,67 @@ static void test_leaves(void)
 	belief_free(map);
 }
 
+static void test_leaf_path(void)
+{
+	struct belief_map *map;
+	struct belief_map *agent;
+	struct belief_map *again;
+	struct proto_view6_window win;
+	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
+	struct proto_map6_cell got;
+	char dir[] = "/tmp/belief-leaf-XXXXXX";
+	char saved[PATH_MAX];
+	char file[PATH_MAX];
+	const char *path;
+	int n;
+
+	expect(mkdtemp(dir) != NULL, "leaf temp dir");
+	expect(getcwd(saved, sizeof saved) != NULL, "leaf getcwd");
+	expect(chdir(dir) == 0, "leaf chdir");
+	map = belief_leaves_new(200, 4, 42);
+	expect(map != NULL, "leaf map");
+	expect(belief_set_leaves(map, 0, "Ada", NULL, "world.str", 1) == 0, "player leaves");
+	path = belief_path(map);
+	expect(path != NULL && strstr(path, "/players/Ada/world") != NULL, "player directory");
+	expect(path != NULL && strstr(path, "/leaf") == NULL, "path is the basename");
+	paint_window(&win, cells, 400, 200, 42, PROTO_TERRAIN_PLAINS);
+	expect(belief_merge(map, &win, cells, PROTO_VIEW6_CELLS, NULL, 0, NULL, 0, 1, 1) == 1,
+	       "leaf merge");
+	expect(belief_flush(map) == 0, "leaf flush");
+	n = snprintf(file, sizeof file, "%s/leaf/6.str", path);
+	expect(n > 0 && (size_t)n < sizeof file && access(file, F_OK) == 0, "leaf file");
+	n = snprintf(file, sizeof file, "%s/6.str", path);
+	expect(n > 0 && (size_t)n < sizeof file && access(file, F_OK) != 0, "old path is absent");
+	again = belief_leaves_new(200, 4, 42);
+	expect(belief_set_leaves(again, 0, "Ada", NULL, "world.str", 1) == 0, "reload leaves");
+	expect(belief_open(again) == 0, "reload leaf");
+	expect(belief_leaf_cell(again, 6, 0, 0, &got) == 0 &&
+		       got.terrain_id == PROTO_TERRAIN_PLAINS,
+	       "reloaded leaf cell");
+	agent = belief_leaves_new(200, 4, 42);
+	expect(belief_set_leaves(agent, 1, "Scout", "harvest-1", "world.str", 1) == 0,
+	       "agent leaves");
+	path = belief_path(agent);
+	expect(path != NULL && strstr(path, "/agents/Scout/harvest-1/world") != NULL,
+	       "agent directory");
+	expect(belief_merge(agent, &win, cells, PROTO_VIEW6_CELLS, NULL, 0, NULL, 0, 1, 1) == 1,
+	       "agent merge");
+	expect(belief_flush(agent) == 0, "agent flush");
+	n = snprintf(file, sizeof file, "%s/leaf/6.str", path);
+	expect(n > 0 && (size_t)n < sizeof file && access(file, F_OK) == 0, "agent leaf file");
+	belief_free(agent);
+	belief_free(again);
+	belief_free(map);
+	expect(chdir(saved) == 0, "restore leaf cwd");
+}
+
 int main(void)
 {
 	test_merge_and_file();
 	test_frames();
 	test_agent_path();
 	test_leaves();
+	test_leaf_path();
 	if (failed) {
 		fprintf(stderr, "belief_test failed\n");
 		return 1;
