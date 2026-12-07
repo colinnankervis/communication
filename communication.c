@@ -59,7 +59,9 @@
  * ruleset_name in --config. A missing key is refused.
  * ruleset6 offers W, A, S, and D when the published affordance
  * set contains that id. A command with one of those ids is queued
- * on the leaf that publishes the actor. A player command is stamped with the session
+ * on the leaf that publishes the actor. A cardinal absent from
+ * that set is still queued when the wrapped step leaves that leaf
+ * and the destination cell can take a body. A player command is stamped with the session
  * account. A registered caste keeps the command's unit actor id when
  * that id was admitted. A memory agent keeps the session account.
  * A capability names its actor. A registered caste accepts that
@@ -231,6 +233,10 @@ struct conn_slot {
 	int32_t origin_x;
 	int32_t origin_y;
 	uint64_t origin_gen;
+	/* Last snapshot generation written on this socket. A leaf
+	 * generation that would not move it forward is raised.
+	 */
+	uint64_t view_generation;
 	/* Profile display name, or the username when that name is empty. */
 	char display_name[PROTO_USERNAME_MAX + 1u];
 };
@@ -2166,7 +2172,60 @@ static int send_view(int fd, uint16_t type, const void *payload, uint32_t nbytes
 	frame.nbytes = nbytes;
 	if (write_full(fd, &frame, sizeof frame) != 0)
 		return -1;
+	if (nbytes == 0)
+		return 0;
 	return write_full(fd, payload, nbytes);
+}
+
+static void copy_live(const struct belief_map *belief, uint8_t live[PROTO_SCAFFOLD_LEAVES])
+{
+	struct proto_view_leaf_grid grid;
+
+	memset(live, 0, PROTO_SCAFFOLD_LEAVES);
+	if (belief_fill_grid(belief, &grid) == 0)
+		memcpy(live, grid.live, PROTO_SCAFFOLD_LEAVES);
+}
+
+static int send_leaf_grid(int fd, const struct belief_map *belief)
+{
+	struct proto_view_leaf_grid grid;
+
+	if (belief_fill_grid(belief, &grid) != 0)
+		return 0;
+	return send_view(fd, (uint16_t)PROTO_VIEW_LEAF_GRID, &grid, (uint32_t)sizeof grid);
+}
+
+/* An object at a canonical world cell is emitted at the window slot,
+ * which may be negative when the 9×9 hangs off the world.
+ */
+static int slot_in_view(int32_t x, int32_t y, int32_t ox, int32_t oy, int32_t world, int32_t *sx,
+			int32_t *sy)
+{
+	int32_t xc[3];
+	int32_t yc[3];
+	int i;
+	int j;
+
+	if (world <= 0)
+		world = 0;
+	xc[0] = x;
+	xc[1] = x - world;
+	xc[2] = x + world;
+	yc[0] = y;
+	yc[1] = y - world;
+	yc[2] = y + world;
+	for (i = 0; i < 3; i++) {
+		if (xc[i] < ox || xc[i] >= ox + (int32_t)PROTO_VIEW6_SIDE)
+			continue;
+		for (j = 0; j < 3; j++) {
+			if (yc[j] < oy || yc[j] >= oy + (int32_t)PROTO_VIEW6_SIDE)
+				continue;
+			*sx = xc[i];
+			*sy = yc[j];
+			return 1;
+		}
+	}
+	return 0;
 }
 
 /* sent_gen receives the generation of the copy that was written.
@@ -2865,7 +2924,25 @@ static int send_window_names(struct bytebuf *out, const struct proto_map6_pub *p
 /* One 9×9 per actor. The window is stitched from the present leaves
  * it touches. A publish delta is leaf-local, so the wire record is
  * a snapshot. *sent_gen is the leaf-sequence fingerprint.
+ * The snapshot generation is not the leaf counter. A client drops a
+ * snapshot whose generation does not move forward, and each leaf
+ * counts on its own.
  */
+static uint64_t wire_generation(int slot, uint64_t leaf_gen)
+{
+	uint64_t sent;
+
+	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return leaf_gen == 0 ? 1u : leaf_gen;
+	sent = conns[slot].view_generation;
+	if (leaf_gen > sent)
+		sent = leaf_gen;
+	else
+		sent++;
+	conns[slot].view_generation = sent;
+	return sent;
+}
+
 struct held_leaf {
 	uint32_t index;
 	int full;
@@ -3084,8 +3161,29 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 		uint32_t pack_cap;
 		struct proto_view_bundle bundle;
 		struct proto_frame frame;
-		uint64_t bundle_gen = 0;
+		uint64_t leaf_max = 0;
+		uint64_t wire_gen;
+		uint8_t live_before[PROTO_SCAFFOLD_LEAVES];
+		int32_t world_side = 0;
+		const struct proto_scaffold_mem_hdr *shdr = NULL;
 
+		if (scaffold_hdr(scaffold_base, scaffold_bytes, &shdr) == 0)
+			world_side = (int32_t)shdr->side * (int32_t)shdr->leaves_wide;
+		for (i = 0; i < nactors; i++) {
+			const struct held_leaf *found = NULL;
+			const struct proto_map6_chunk *chunk;
+			int32_t ax = 0;
+			int32_t ay = 0;
+
+			if (held_actor(held, nheld, actors[i], caste, &ax, &ay, &found) != 0 ||
+			    found == NULL)
+				continue;
+			chunk = (const struct proto_map6_chunk *)found->image;
+			if (chunk->generation > leaf_max)
+				leaf_max = chunk->generation;
+		}
+		wire_gen = wire_generation(slot, leaf_max);
+		copy_live(belief, live_before);
 		pack_cap = (uint32_t)sizeof bundle +
 			   nactors * ((uint32_t)sizeof(struct proto_view_bundle_entry) +
 				      COMM_ENTRY_MAX);
@@ -3144,8 +3242,16 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 						continue;
 					one.x += held[h].ox;
 					one.y += held[h].oy;
-					if (!in_view9(one.x, one.y, win.origin_x, win.origin_y))
-						continue;
+					{
+						int32_t sx = one.x;
+						int32_t sy = one.y;
+
+						if (!slot_in_view(one.x, one.y, win.origin_x, win.origin_y,
+								  world_side, &sx, &sy))
+							continue;
+						one.x = sx;
+						one.y = sy;
+					}
 					if (pub_for_object(&held[h], one.object_id,
 							   &shown_pubs[nshown]) != 0) {
 						free(pack);
@@ -3161,8 +3267,6 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 			if (m6 != NULL) {
 				generation = m6->generation;
 				map_flags = m6->flags;
-				if (bundle_gen == 0)
-					bundle_gen = generation;
 				afford = actor_leaf->full &&
 					 actor_leaf->n >= proto_map6_image_bytes(m6->cell_count);
 				if (afford) {
@@ -3190,7 +3294,7 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 				}
 			}
 			memset(&snap, 0, sizeof snap);
-			snap.generation = generation;
+			snap.generation = wire_gen;
 			snap.cell_count = PROTO_VIEW6_CELLS;
 			snap.object_count = nshown;
 			snap.ruleset_id = 6u;
@@ -3254,7 +3358,7 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 			origin_save(slot, caste, actors[i], win.origin_x, win.origin_y,
 				    win.world_gen);
 		}
-		bundle.generation = bundle_gen;
+		bundle.generation = wire_gen;
 		memcpy(pack, &bundle, sizeof bundle);
 		memset(&frame, 0, sizeof frame);
 		frame.magic = PROTO_VIEW_MAGIC;
@@ -3267,6 +3371,14 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 			goto out;
 		}
 		free(pack);
+		if (belief != NULL) {
+			uint8_t live_after[PROTO_SCAFFOLD_LEAVES];
+
+			copy_live(belief, live_after);
+			if (memcmp(live_before, live_after, sizeof live_before) != 0 &&
+			    send_leaf_grid(fd, belief) != 0)
+				goto out;
+		}
 	}
 	if (dirty)
 		(void)belief_flush(belief);
@@ -3358,7 +3470,34 @@ static int send_actions(struct bytebuf *out, const struct proto_map_chunk *image
 /* Legal ids come from the actor's leaf. An unknown actor uses the
  * first present leaf so a test ruleset still runs. ruleset6 is not
  * called on a short image: its affordance block is the trailer.
+ * A cardinal missing from that list is still legal when the step
+ * leaves the actor's leaf and the destination cell can take a body.
  */
+static int cardinal_step(uint16_t action_id, int32_t *dx, int32_t *dy)
+{
+	if (action_id == (uint16_t)PROTO_ACTION_W) {
+		*dx = 0;
+		*dy = 1;
+		return 1;
+	}
+	if (action_id == (uint16_t)PROTO_ACTION_A) {
+		*dx = -1;
+		*dy = 0;
+		return 1;
+	}
+	if (action_id == (uint16_t)PROTO_ACTION_S) {
+		*dx = 0;
+		*dy = -1;
+		return 1;
+	}
+	if (action_id == (uint16_t)PROTO_ACTION_D) {
+		*dx = 1;
+		*dy = 0;
+		return 1;
+	}
+	return 0;
+}
+
 static int action_is_legal(uint64_t observer, uint16_t action_id)
 {
 	uint16_t ids[PROTO_VIEW_MAX_ACTIONS];
@@ -3369,17 +3508,24 @@ static int action_is_legal(uint64_t observer, uint16_t action_id)
 	size_t image_n = 0;
 	const struct proto_scaffold_mem_hdr *hdr;
 	const struct proto_map6_chunk *m6;
+	int32_t wx = 0;
+	int32_t wy = 0;
+	int32_t dx = 0;
+	int32_t dy = 0;
 	int found = 0;
 	int have = 0;
+	int placed = 0;
 
 	if (scaffold_base == NULL || ruleset == NULL || ruleset->legal_actions == NULL)
 		return 0;
-	if (scaffold_find_actor(scaffold_base, scaffold_bytes, observer, 1, &leaf, NULL, NULL) == 0)
+	if (scaffold_find_actor(scaffold_base, scaffold_bytes, observer, 1, &leaf, &wx, &wy) == 0) {
 		have = 1;
-	else if (scaffold_find_actor(scaffold_base, scaffold_bytes, observer, 0, &leaf, NULL,
-				     NULL) == 0)
+		placed = 1;
+	} else if (scaffold_find_actor(scaffold_base, scaffold_bytes, observer, 0, &leaf, &wx,
+				       &wy) == 0) {
 		have = 1;
-	else if (scaffold_hdr(scaffold_base, scaffold_bytes, &hdr) == 0) {
+		placed = 1;
+	} else if (scaffold_hdr(scaffold_base, scaffold_bytes, &hdr) == 0) {
 		for (i = 0; i < hdr->leaf_count; i++) {
 			uint32_t present = 0;
 
@@ -3416,7 +3562,9 @@ static int action_is_legal(uint64_t observer, uint16_t action_id)
 		}
 	}
 	free(image);
-	return found;
+	if (found || !placed || !cardinal_step(action_id, &dx, &dy))
+		return found;
+	return scaffold_cross_enterable(scaffold_base, scaffold_bytes, wx, wy, dx, dy, leaf);
 }
 
 static int send_reject(int fd, uint16_t reason, uint32_t action_id,
@@ -3742,11 +3890,12 @@ static int enqueue_locked(struct proto_control_session *session, uint32_t sessio
 	 * scan text. actor_id stays on the slot. reserved1 stays the
 	 * annex index, or the owner account for SPAWNUNIT and CLAIM.
 	 * A worker copies session_id with the slot under leaf[i].mu.
-	 * There is no PROTO_RESULT_* for a command that reached a leaf
-	 * the actor has already left. After that leaf publishes (sequence
-	 * advances and is even), a posted seq with no PROTO_RESULT_OK
-	 * whose published cell names another leaf is resent there and is
-	 * not shown to the client. An OK result is not resent.
+	 * A completed crossing records PROTO_RESULT_OK on the leaf the
+	 * body left. That result is not resent. A command that reached
+	 * a leaf the actor has already left, with no PROTO_RESULT_OK,
+	 * is resent on the leaf the published cell names after that
+	 * leaf publishes (sequence advances and is even). The resend
+	 * is not shown to the client.
 	 */
 	queue->slot[queue->write_index % PROTO_QUEUE_CAP] = slot;
 	queue_note_occ(queue, used + 1u);
@@ -4536,13 +4685,31 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 		struct belief_frame *frames = NULL;
 		uint32_t count = 0;
 		uint32_t i;
+		int leaf_sel = -1;
+		int selected = 0;
 
 		if (frame.nbytes == 0) {
 			use = NULL;
 		} else if (frame.nbytes == (uint32_t)sizeof req) {
+			int body_leaf = -1;
+
 			memset(&req, 0, sizeof req);
-			if (read_full(fd, &req, sizeof req) != 0 || req.reserved != 0 ||
+			if (read_full(fd, &req, sizeof req) != 0 ||
 			    (req.have_base != 0 && req.have_base != 1)) {
+				send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
+				return -1;
+			}
+			if (req.reserved == PROTO_VIEW_LEAF_BODY && scaffold_base != NULL) {
+				uint32_t leaf = 0;
+				int caste = (uint32_t)session < PROTO_CONTROL_REGION_SESSION_CAP &&
+					    conns[session].agent;
+
+				if (scaffold_find_actor(scaffold_base, scaffold_bytes, actor, caste,
+							&leaf, NULL, NULL) == 0)
+					body_leaf = (int)leaf;
+			}
+			selected = belief_select_leaf(belief, req.reserved, body_leaf, &leaf_sel);
+			if (selected < 0) {
 				send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
 				return -1;
 			}
@@ -4553,7 +4720,14 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 		}
 		if (belief == NULL)
 			return TAKE_MAP;
-		if (belief_encode(belief, use, &frames, &count) != 0) {
+		if (send_leaf_grid(fd, belief) != 0)
+			return -1;
+		if (selected > 0) {
+			if (share_live != NULL)
+				*share_live = 1;
+			return TAKE_MAP;
+		}
+		if (belief_encode(belief, use, leaf_sel, &frames, &count) != 0) {
 			belief_frames_free(frames, count);
 			return -1;
 		}
@@ -4920,6 +5094,7 @@ static int claim_slot(int fd, const struct job_result *result)
 		conns[i].origin_x = 0;
 		conns[i].origin_y = 0;
 		conns[i].origin_gen = 0;
+		conns[i].view_generation = 0;
 		memset(conns[i].display_name, 0, sizeof conns[i].display_name);
 		if (result->name_len > 0 && result->name_len <= PROTO_USERNAME_MAX)
 			memcpy(conns[i].display_name, result->display_name, result->name_len);
@@ -4965,6 +5140,7 @@ static void release_slot(int slot)
 		conns[slot].origin_x = 0;
 		conns[slot].origin_y = 0;
 		conns[slot].origin_gen = 0;
+		conns[slot].view_generation = 0;
 		memset(conns[slot].display_name, 0, sizeof conns[slot].display_name);
 	}
 	pthread_mutex_unlock(&conn_mu);
@@ -5344,9 +5520,10 @@ struct team_push {
 	int live;
 };
 
-/* The client cache learns a teammate window only from a map frame.
- * share_live stays clear until the login image has been sent, so a
- * delta cannot arrive in the middle of that load.
+/* The client cache learns a teammate window from this map frame.
+ * A player session is live after the first observation. An agent
+ * session stays quiet until its map request has been answered, so
+ * a delta cannot arrive in the middle of that image.
  */
 static int push_team_window(void *ctx, const struct proto_view6_window *win,
 			    uint64_t generation, uint64_t sim_tick)
@@ -5696,16 +5873,31 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
+		/* The player has no login image. Teammate windows can
+		 * follow the first observation. An agent still waits
+		 * for its map request.
+		 */
+		if (!result.agent && belief != NULL)
+			share.live = 1;
 		for (;;) {
 			struct pollfd pfd;
 			int pr;
 			int taken;
 
 			if (belief != NULL) {
-				int changed = bus_apply((uint32_t)slot, belief, push_team_window,
-							&share);
+				uint8_t live_before[PROTO_SCAFFOLD_LEAVES];
+				uint8_t live_after[PROTO_SCAFFOLD_LEAVES];
+				int changed;
 
+				copy_live(belief, live_before);
+				changed = bus_apply((uint32_t)slot, belief, push_team_window, &share);
+				copy_live(belief, live_after);
 				if (changed < 0) {
+					note_disc(slot, COMM_DISC_ERROR);
+					break;
+				}
+				if (memcmp(live_before, live_after, sizeof live_before) != 0 &&
+				    send_leaf_grid(fd, belief) != 0) {
 					note_disc(slot, COMM_DISC_ERROR);
 					break;
 				}
@@ -5799,6 +5991,8 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
+		if (!result.agent && belief != NULL)
+			share.live = 1;
 		while ((rd = read_full(fd, &sink, 1)) == 0)
 			continue;
 		if (rd < 0)

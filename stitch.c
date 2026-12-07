@@ -56,6 +56,16 @@ int scaffold_leaf_meta(const void *base, size_t base_n, uint32_t index,
 	return 0;
 }
 
+static int32_t wrap_axis(int32_t v, int32_t world)
+{
+	if (world <= 0)
+		return v;
+	v %= world;
+	if (v < 0)
+		v += world;
+	return v;
+}
+
 int scaffold_world_leaf(const void *base, size_t base_n, int32_t x, int32_t y,
 			uint32_t *index, int32_t *local_x, int32_t *local_y)
 {
@@ -307,6 +317,83 @@ int scaffold_find_actor(const void *base, size_t base_n, uint64_t actor, int cas
 }
 
 static const struct proto_map6_cell *sample_local(const unsigned char *image, size_t n,
+						  int32_t lx, int32_t ly, uint32_t side);
+
+/* 1 a positioned body occupies the cell. 0 the cell is clear.
+ * -1 the object table is not in this copy.
+ */
+static int body_blocks(const unsigned char *image, size_t n, int32_t lx, int32_t ly)
+{
+	const struct proto_map6_chunk *chunk;
+	size_t cells_n = 0;
+	const struct proto_map_object *objs;
+	uint32_t i;
+
+	if (image == NULL || n < sizeof *chunk)
+		return -1;
+	chunk = (const struct proto_map6_chunk *)image;
+	if (chunk_ok(chunk, n, &cells_n, NULL) != 0)
+		return -1;
+	if (chunk->object_count == 0)
+		return 0;
+	if (chunk->object_count > PROTO_MAP6_OBJECT_CAP || cells_n > n ||
+	    (size_t)chunk->object_count * sizeof *objs > n - cells_n)
+		return -1;
+	objs = (const struct proto_map_object *)(image + cells_n);
+	for (i = 0; i < chunk->object_count; i++) {
+		if (objs[i].x != lx || objs[i].y != ly)
+			continue;
+		if ((objs[i].flags & (uint32_t)PROTO_OBJECT_CARRIED) != 0)
+			continue;
+		return 1;
+	}
+	return 0;
+}
+
+int scaffold_cross_enterable(const void *base, size_t base_n, int32_t x, int32_t y,
+			     int32_t dx, int32_t dy, uint32_t src)
+{
+	const struct proto_scaffold_mem_hdr *hdr;
+	int32_t world;
+	int32_t nx;
+	int32_t ny;
+	uint32_t dst = 0;
+	int32_t lx = 0;
+	int32_t ly = 0;
+	unsigned char *image = NULL;
+	size_t n = 0;
+	const struct proto_map6_cell *cell;
+	int blocks;
+	int cardinal;
+
+	if (scaffold_hdr(base, base_n, &hdr) != 0)
+		return 0;
+	cardinal = (dx == 0 && (dy == 1 || dy == -1)) || (dy == 0 && (dx == 1 || dx == -1));
+	if (!cardinal)
+		return 0;
+	world = (int32_t)hdr->side * (int32_t)hdr->leaves_wide;
+	nx = wrap_axis(x + dx, world);
+	ny = wrap_axis(y + dy, world);
+	if (scaffold_world_leaf(base, base_n, nx, ny, &dst, &lx, &ly) != 0)
+		return 0;
+	if (dst == src)
+		return 0;
+	if (scaffold_copy_leaf(base, base_n, dst, 0, &image, &n) != 0)
+		return 0;
+	cell = sample_local(image, n, lx, ly, hdr->side);
+	if (cell == NULL || cell->terrain_id == PROTO_TERRAIN_WATER ||
+	    cell->terrain_id == PROTO_TERRAIN_MOUNTAIN) {
+		free(image);
+		return 0;
+	}
+	blocks = body_blocks(image, n, lx, ly);
+	free(image);
+	if (blocks != 0)
+		return 0;
+	return 1;
+}
+
+static const struct proto_map6_cell *sample_local(const unsigned char *image, size_t n,
 						  int32_t lx, int32_t ly, uint32_t side)
 {
 	const struct proto_map6_chunk *chunk;
@@ -359,6 +446,9 @@ int scaffold_stitch(const void *base, size_t base_n, int32_t cx, int32_t cy,
 				&cells[(uint32_t)ly * PROTO_VIEW6_SIDE + (uint32_t)lx];
 			int32_t wx = win->origin_x + lx;
 			int32_t wy = win->origin_y + ly;
+			int32_t world = (int32_t)hdr->side * (int32_t)hdr->leaves_wide;
+			int32_t sx = wrap_axis(wx, world);
+			int32_t sy = wrap_axis(wy, world);
 			uint32_t index = 0;
 			int32_t local_x = 0;
 			int32_t local_y = 0;
@@ -367,7 +457,7 @@ int scaffold_stitch(const void *base, size_t base_n, int32_t cx, int32_t cy,
 			memset(out, 0, sizeof *out);
 			out->x = wx;
 			out->y = wy;
-			if (scaffold_world_leaf(base, base_n, wx, wy, &index, &local_x,
+			if (scaffold_world_leaf(base, base_n, sx, sy, &index, &local_x,
 						&local_y) != 0)
 				continue;
 			if (index >= PROTO_SCAFFOLD_LEAVES)

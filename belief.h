@@ -94,10 +94,38 @@ int belief_merge(struct belief_map *map, const struct proto_view6_window *win,
  * world_gen and have_base 1 is one MAP_DELTA of cells and objects
  * above watermark, or a full image when the ops would pass
  * PROTO_DELTA_MAX. A world_gen mismatch is a full image.
+ * leaf_sel -1 is every live leaf. leaf_sel >= 0 is that leaf only.
  * *out is one malloc. Each frame's bytes is its own malloc.
  */
 int belief_encode(const struct belief_map *map, const struct proto_view_map_request *req,
-		  struct belief_frame **out, uint32_t *count);
+		  int leaf_sel, struct belief_frame **out, uint32_t *count);
+
+/* 0 and *leaf_sel is the leaf to encode. -1 is every live leaf.
+ * 1 means the body leaf is not published yet: send the flag grid
+ * and no image. -1 means reserved is not a leaf selector.
+ * body_leaf is the scaffold index, or -1 when the body is absent.
+ * reserved 0 is every leaf. PROTO_VIEW_LEAF_BODY uses body_leaf.
+ * reserved in 1..leaf_count is leaf reserved-1.
+ */
+int belief_select_leaf(const struct belief_map *map, uint32_t reserved, int body_leaf,
+		       int *leaf_sel);
+
+/* 0 filled the 32-byte flag grid from the in-memory leaves.
+ * -1 when this map is not a leaf set.
+ */
+int belief_fill_grid(const struct belief_map *map, struct proto_view_leaf_grid *out);
+
+/* 0 copied the local cell. -1 when that leaf is absent or the
+ * coordinate is outside the leaf.
+ */
+int belief_leaf_cell(const struct belief_map *map, uint32_t index, int32_t local_x,
+		     int32_t local_y, struct proto_map6_cell *out);
+
+/* 0 when that object is stored on the leaf. *local_x and *local_y
+ * are the leaf coordinates. -1 when it is absent.
+ */
+int belief_leaf_object(const struct belief_map *map, uint32_t index, uint64_t object_id,
+		       int32_t *local_x, int32_t *local_y);
 
 /* One MAP_DELTA of the cells and objects stored in win. A further
  * frame carries objects when they do not fit beside the cells.

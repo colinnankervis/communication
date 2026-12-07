@@ -81,13 +81,14 @@ the map lock.
 This version does not add a map after startup. There is no map
 daemon and no lock daemon.
 
-A command that reached a leaf the actor has already left is not a
-view result. There is no `PROTO_RESULT_*` for that case. After that
-leaf publishes (its sequence advances and is even), a posted seq
-with no `PROTO_RESULT_OK` whose published cell names another leaf
-is resent there. An OK result is not resent. The layout is
-`protocol/docs/architecture/scaffold.md`. The belief files are
-`map6.md`.
+A completed crossing records `PROTO_RESULT_OK` on the leaf the
+body left. That result is not resent. A command that reached a
+leaf the actor has already left, with no `PROTO_RESULT_OK`, is
+not a view result. After that leaf publishes (its sequence
+advances and is even), a posted seq with no `PROTO_RESULT_OK`
+whose published cell names another leaf is resent there. The
+layout is `protocol/docs/architecture/scaffold.md`. The belief
+files are `map6.md`.
 
 
 Login
@@ -202,9 +203,14 @@ ruleset is another export beside that call. ruleset6 offers an id
 only when the published affordance block has a target for this
 observer. W, A, S, and D are 5, 6, 7, and 8: up, left, down, and
 right. The frame nbytes is the actions record. The uint16 ids
-follow and pad to 4 bytes. A command is queued only when its id is
-in that list. The admission check copies the published front, then
-calls `legal_actions` on that copy. HARVEST (9) is present when the published block lists that entity.
+follow and pad to 4 bytes. A command is queued when its id is in
+that list. A cardinal absent from the list is still queued when the
+wrapped step leaves the actor's leaf onto a cell that can take a
+body. Water, a mountain, and a positioned body refuse that step. A
+carried body leaves the cell open. A step that stays on the actor's
+leaf still requires the published id. The admission check copies
+the actor's leaf, then calls `legal_actions` on that copy, and
+reads the destination leaf for that extra cardinal. HARVEST (9) is present when the published block lists that entity.
 DEPOSIT (10) is present for this account when the block lists at
 least one carried item. The snapshot header carries `ruleset_id` 6
 and `sim_tick`. HELLO does not. It does not send a hint. After the
@@ -250,6 +256,11 @@ every 100 milliseconds, if the map generation it last sent has
 changed, it sends a snapshot and the same legal actions. That push
 is how other players' moves arrive. A heartbeat is not a request
 for it. The client reads a stream of view frames.
+The snapshot generation on that stream is the highest leaf
+generation in the bundle. When that value would not move past the
+generation last sent on this socket, the daemon sends one past
+that last value. A cross onto a leaf with a lower counter still
+replaces the view. Belief storage keeps the leaf counter.
 
 A HEARTBEAT frame is view type 7, `nbytes` 0, and `reserved` 0.
 There is no payload. The client may send it after the view HELLO.
