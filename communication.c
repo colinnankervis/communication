@@ -5520,9 +5520,10 @@ struct team_push {
 	int live;
 };
 
-/* The client cache learns a teammate window only from a map frame.
- * share_live stays clear until the login image has been sent, so a
- * delta cannot arrive in the middle of that load.
+/* The client cache learns a teammate window from this map frame.
+ * A player session is live after the first observation. An agent
+ * session stays quiet until its map request has been answered, so
+ * a delta cannot arrive in the middle of that image.
  */
 static int push_team_window(void *ctx, const struct proto_view6_window *win,
 			    uint64_t generation, uint64_t sim_tick)
@@ -5872,6 +5873,12 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
+		/* The player has no login image. Teammate windows can
+		 * follow the first observation. An agent still waits
+		 * for its map request.
+		 */
+		if (!result.agent && belief != NULL)
+			share.live = 1;
 		for (;;) {
 			struct pollfd pfd;
 			int pr;
@@ -5984,6 +5991,8 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
+		if (!result.agent && belief != NULL)
+			share.live = 1;
 		while ((rd = read_full(fd, &sink, 1)) == 0)
 			continue;
 		if (rd < 0)
