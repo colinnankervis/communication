@@ -479,6 +479,149 @@ static void test_leaf_path(void)
 	expect(chdir(saved) == 0, "restore leaf cwd");
 }
 
+struct cargo_seen {
+	uint64_t account_id;
+	uint64_t object_id;
+	uint32_t designation_id;
+	int32_t quantity;
+};
+
+static int frame_has_cargo(const struct belief_frame *frames, uint32_t count,
+			   const struct cargo_seen *want)
+{
+	uint32_t f;
+
+	for (f = 0; f < count; f++) {
+		struct proto_view_map_delta delta;
+		const uint8_t *p;
+		size_t at;
+		uint32_t op;
+
+		if (frames[f].type != (uint16_t)PROTO_VIEW_MAP_DELTA ||
+		    frames[f].nbytes < sizeof delta + sizeof(struct proto_view6_window))
+			continue;
+		memcpy(&delta, frames[f].bytes, sizeof delta);
+		p = frames[f].bytes;
+		at = sizeof delta + sizeof(struct proto_view6_window);
+		for (op = 0; op < delta.op_count; op++) {
+			struct proto_delta_op hdr;
+			uint64_t account_id;
+			uint64_t object_id;
+			uint32_t kind;
+			int32_t qty;
+
+			if (at + sizeof hdr > frames[f].nbytes)
+				return 0;
+			memcpy(&hdr, p + at, sizeof hdr);
+			at += sizeof hdr;
+			if (at + hdr.nbytes > frames[f].nbytes)
+				return 0;
+			if (hdr.code == (uint16_t)PROTO_DELTA_CARGO_REPLACE && hdr.nbytes == 28u) {
+				memcpy(&account_id, p + at, sizeof account_id);
+				memcpy(&object_id, p + at + 8, sizeof object_id);
+				memcpy(&kind, p + at + 16, sizeof kind);
+				memcpy(&qty, p + at + 20, sizeof qty);
+				if (account_id == want->account_id && object_id == want->object_id &&
+				    kind == want->designation_id && qty == want->quantity)
+					return 1;
+			}
+			at += hdr.nbytes;
+		}
+	}
+	return 0;
+}
+
+static void test_packs(void)
+{
+	struct belief_map *flat;
+	struct belief_map *leaves;
+	struct proto_view6_window win;
+	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
+	struct proto_map_object obj;
+	struct proto_msg_pack pack;
+	struct belief_frame *frames = NULL;
+	uint32_t count = 0;
+	struct cargo_seen want;
+	int32_t lx = 0;
+	int32_t ly = 0;
+
+	flat = belief_new(20, 20, 7);
+	expect(flat != NULL, "flat pack map");
+	fill_window(&win, cells, 10, 10, 20, 20, 7, 1, 1);
+	memset(&obj, 0, sizeof obj);
+	obj.object_id = 1049;
+	obj.x = 10;
+	obj.y = 10;
+	obj.designation_id = 20;
+	expect(belief_merge(flat, &win, cells, PROTO_VIEW6_CELLS, &obj, 1, NULL, 0, 1, 1) == 1,
+	       "flat hall");
+	memset(&pack, 0, sizeof pack);
+	pack.object_id = 1049;
+	pack.count = 0;
+	pack.cap = PROTO_MAP6_CARGO_CAP;
+	expect(belief_remember_packs(flat, &pack, 1) == 1, "remember empty");
+	expect(belief_remember_packs(flat, &pack, 1) == 0, "same empty pack");
+	pack.object_id = 0;
+	expect(belief_remember_packs(flat, &pack, 1) == 0, "id 0 is skipped");
+	pack.object_id = 1049;
+	pack.count = 9;
+	expect(belief_remember_packs(flat, &pack, 1) == 0, "count past 8 is skipped");
+	expect(belief_encode_window(flat, &win, 4, 6, &frames, &count) == 0, "flat encode");
+	memset(&want, 0, sizeof want);
+	want.account_id = 1049;
+	expect(frame_has_cargo(frames, count, &want), "empty pack is a marker");
+	belief_frames_free(frames, count);
+	frames = NULL;
+	memset(&pack, 0, sizeof pack);
+	pack.object_id = 1049;
+	pack.count = 1;
+	pack.cap = PROTO_MAP6_CARGO_CAP;
+	pack.item_id[0] = 1052;
+	pack.item_kind[0] = 11;
+	pack.item_qty[0] = 1;
+	expect(belief_remember_packs(flat, &pack, 1) == 1, "remember meat");
+	expect(belief_encode_window(flat, &win, 4, 6, &frames, &count) == 0, "flat meat encode");
+	want.object_id = 1052;
+	want.designation_id = 11;
+	want.quantity = 1;
+	expect(frame_has_cargo(frames, count, &want), "meat item is a replace");
+	want.object_id = 0;
+	want.designation_id = 0;
+	want.quantity = 0;
+	expect(!frame_has_cargo(frames, count, &want), "a filled pack is not a marker");
+	belief_frames_free(frames, count);
+	belief_free(flat);
+
+	leaves = belief_leaves_new(200, 4, 42);
+	expect(leaves != NULL, "leaf pack map");
+	paint_window(&win, cells, 10, 0, 42, PROTO_TERRAIN_PLAINS);
+	memset(&obj, 0, sizeof obj);
+	obj.object_id = 1049;
+	obj.x = 9;
+	obj.y = -1;
+	obj.designation_id = 20;
+	expect(belief_merge(leaves, &win, cells, PROTO_VIEW6_CELLS, &obj, 1, NULL, 0, 1, 1) == 1,
+	       "edge hall");
+	expect(belief_leaf_object(leaves, 12, 1049, &lx, &ly) == 0 && lx == 9 && ly == 199,
+	       "hall sits on leaf 12");
+	memset(&pack, 0, sizeof pack);
+	pack.object_id = 1049;
+	pack.count = 0;
+	pack.cap = PROTO_MAP6_CARGO_CAP;
+	expect(belief_remember_packs(leaves, &pack, 1) == 1, "remember leaf pack");
+	expect(belief_encode_window(leaves, &win, 4, 6, &frames, &count) == 0, "leaf encode");
+	memset(&want, 0, sizeof want);
+	want.account_id = 1049;
+	expect(frame_has_cargo(frames, count, &want), "leaf window carries the marker");
+	belief_frames_free(frames, count);
+	frames = NULL;
+	paint_window(&win, cells, 400, 200, 42, PROTO_TERRAIN_PLAINS);
+	expect(belief_encode_window(leaves, &win, 4, 6, &frames, &count) == 0, "other window");
+	expect(!frame_has_cargo(frames, count, &want), "a far window omits the pack");
+	belief_frames_free(frames, count);
+	belief_free(leaves);
+}
+
 int main(void)
 {
 	test_merge_and_file();
@@ -486,6 +629,7 @@ int main(void)
 	test_agent_path();
 	test_leaves();
 	test_leaf_path();
+	test_packs();
 	if (failed) {
 		fprintf(stderr, "belief_test failed\n");
 		return 1;

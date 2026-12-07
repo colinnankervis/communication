@@ -775,7 +775,8 @@ static void fill_name(struct proto_msg_name *dst, uint64_t object_id,
 int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 		const struct proto_map6_cell *cells, const struct proto_map_object *objs,
 		uint32_t nobj, const struct proto_map6_pub *pubs, uint32_t npub,
-		uint64_t generation, uint64_t sim_tick)
+		uint64_t generation, uint64_t sim_tick, const struct proto_msg_pack *packs,
+		uint32_t npack)
 {
 	struct proto_msg_route route;
 	unsigned char *packed;
@@ -785,6 +786,7 @@ int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 	uint32_t length;
 	uint32_t i;
 	size_t need;
+	size_t limit;
 
 	if (!bus_on || win == NULL || cells == NULL || slot >= PROTO_CONTROL_REGION_SESSION_CAP)
 		return 0;
@@ -792,6 +794,10 @@ int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 		nobj = PROTO_VIEW_MAX_OBJECTS;
 	if (nobj > 0 && objs == NULL)
 		return 0;
+	if (packs == NULL)
+		npack = 0;
+	if (npack > 32u)
+		npack = 32u;
 	pthread_mutex_lock(&bus_mu);
 	if (!slots[slot].on || !slots[slot].belief || slots[slot].team_id == 0) {
 		pthread_mutex_unlock(&bus_mu);
@@ -802,9 +808,17 @@ int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 	login_id = slots[slot].login_id;
 	pthread_mutex_unlock(&bus_mu);
 
-	need = sizeof route + (size_t)nobj * sizeof(struct proto_map_object) +
-	       (size_t)nobj * sizeof(struct proto_msg_name);
-	if (need > PROTO_MSG_SLOT - sizeof(struct proto_msg_slot))
+	need = proto_msg_viewport_base(nobj);
+	limit = PROTO_MSG_SLOT - sizeof(struct proto_msg_slot);
+	while (npack > 0 &&
+	       need + sizeof(struct proto_msg_pack_hdr) +
+		       (size_t)npack * sizeof(struct proto_msg_pack) >
+		   limit)
+		npack--;
+	if (npack > 0)
+		need += sizeof(struct proto_msg_pack_hdr) +
+			(size_t)npack * sizeof(struct proto_msg_pack);
+	if (need > limit)
 		return 0;
 	packed = malloc(need);
 	if (packed == NULL)
@@ -830,6 +844,15 @@ int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 		memcpy(out_objs, objs, (size_t)nobj * sizeof *out_objs);
 		for (i = 0; i < nobj; i++)
 			fill_name(&out_names[i], objs[i].object_id, pubs, npub);
+	}
+	if (npack > 0) {
+		struct proto_msg_pack_hdr hdr;
+		unsigned char *suf = packed + proto_msg_viewport_base(nobj);
+
+		memset(&hdr, 0, sizeof hdr);
+		hdr.count = npack;
+		memcpy(suf, &hdr, sizeof hdr);
+		memcpy(suf + sizeof hdr, packs, (size_t)npack * sizeof *packs);
 	}
 	length = (uint32_t)need;
 
@@ -871,18 +894,16 @@ static int apply_one(struct belief_map *belief, const unsigned char *payload, ui
 	struct proto_map6_pub *pubs = NULL;
 	const struct proto_map_object *objs;
 	const struct proto_msg_name *names;
-	size_t need;
+	const struct proto_msg_pack *packs = NULL;
+	uint32_t npack = 0;
 	uint32_t i;
 	int changed;
+	int pack_changed = 0;
 
 	if (length < sizeof route)
 		return 0;
 	memcpy(&route, payload, sizeof route);
-	if (route.nobj > PROTO_VIEW_MAX_OBJECTS)
-		return 0;
-	need = sizeof route + (size_t)route.nobj * sizeof(struct proto_map_object) +
-	       (size_t)route.nobj * sizeof(struct proto_msg_name);
-	if (need != length)
+	if (proto_msg_viewport_ok(payload, length, route.nobj, &npack, &packs) != 0)
 		return 0;
 	objs = (const struct proto_map_object *)(payload + sizeof route);
 	names = (const struct proto_msg_name *)(objs + route.nobj);
@@ -901,6 +922,15 @@ static int apply_one(struct belief_map *belief, const unsigned char *payload, ui
 	changed = belief_merge(belief, &route.win, route.cells, PROTO_VIEW6_CELLS, objs,
 			       route.nobj, pubs, route.nobj, route.generation, route.sim_tick);
 	free(pubs);
+	if (changed < 0)
+		return changed;
+	if (npack > 0) {
+		pack_changed = belief_remember_packs(belief, packs, npack);
+		if (pack_changed < 0)
+			return -1;
+	}
+	if (changed == 0 && pack_changed > 0)
+		return 1;
 	return changed;
 }
 

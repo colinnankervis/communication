@@ -116,6 +116,28 @@ static int pull_subscribe(void *ring, uint32_t *login_type, uint64_t *login_id, 
 	return 1;
 }
 
+static void drain_out(void *ring)
+{
+	unsigned char junk[PROTO_MSG_SLOT];
+	int quiet = 0;
+
+	while (quiet < 20) {
+		struct timespec pause;
+		uint32_t type = 0;
+		uint32_t team = 0;
+		uint32_t n = 0;
+
+		if (proto_msg_pull(ring, &type, &team, junk, PROTO_MSG_SLOT, &n) == 1) {
+			quiet = 0;
+			continue;
+		}
+		pause.tv_sec = 0;
+		pause.tv_nsec = 1000000L;
+		nanosleep(&pause, NULL);
+		quiet++;
+	}
+}
+
 static int wait_apply(uint32_t slot, struct belief_map *map)
 {
 	int i;
@@ -183,7 +205,7 @@ int main(void)
 		}
 		expect(seen2 == 1 && seen3 == 1 && seen4 == 1, "three logins announced once");
 	}
-	expect(bus_publish(0, &win, cells, &obj, 1, &pub, 1, 11, 22) == 0, "publish");
+	expect(bus_publish(0, &win, cells, &obj, 1, &pub, 1, 11, 22, NULL, 0) == 0, "publish");
 	sibling = belief_new(20, 20, 7);
 	expect(sibling != NULL, "sibling map");
 	if (sibling != NULL) {
@@ -202,7 +224,8 @@ int main(void)
 		}
 		belief_free(waiting);
 	}
-	expect(bus_publish(3, &win, cells, &obj, 1, &pub, 1, 11, 22) == 0, "flag clear publish");
+	expect(bus_publish(3, &win, cells, &obj, 1, &pub, 1, 11, 22, NULL, 0) == 0,
+	       "flag clear publish");
 	rc = wait_pull(outbound.mem, &type, &team, payload, &length);
 	expect(rc == 1, "outbound slot");
 	expect(type == PROTO_MSG_TYPE_VIEWPORT && team == 1u, "outbound header");
@@ -216,6 +239,9 @@ int main(void)
 		expect(route.source_type == 1u && route.source_id == 2u, "source login");
 		expect(route.dest_id == 0 && route.dest_type == 0, "unset destination");
 		expect(route.nobj == 1u && route.cells[40].terrain_id == 3u, "packed cells");
+		expect(length == proto_msg_viewport_base(route.nobj), "old length");
+		expect(proto_msg_viewport_ok(payload, length, route.nobj, NULL, NULL) == 0,
+		       "old viewport");
 		expect(names[0].name_len == 4 && memcmp(names[0].name, "deer", 4) == 0, "packed name");
 		expect(proto_msg_pull(outbound.mem, &type, &team, payload, PROTO_MSG_SLOT,
 				      &length) == 0,
@@ -263,7 +289,7 @@ int main(void)
 				      &junk_n) == 0,
 		       "one caste unbind posts nothing");
 	}
-	expect(bus_publish(0, &win, cells, &obj, 1, &pub, 1, 12, 23) == 0, "second publish");
+	expect(bus_publish(0, &win, cells, &obj, 1, &pub, 1, 12, 23, NULL, 0) == 0, "second publish");
 	if (sibling != NULL)
 		expect(bus_apply(1, sibling, NULL, NULL) == 0, "unbound sibling");
 	belief_free(sibling);
@@ -528,6 +554,77 @@ int main(void)
 			nanosleep(&pause, NULL);
 		}
 		expect(!saw, "released actor is not given the request");
+	}
+	{
+		struct proto_msg_pack pack;
+		struct belief_map *recv;
+		unsigned char got[PROTO_MSG_SLOT];
+		struct proto_msg_route route;
+		const struct proto_msg_pack *held = NULL;
+		uint32_t npack = 0;
+		uint32_t got_type = 0;
+		uint32_t got_team = 0;
+		uint32_t got_n = 0;
+
+		memset(&pack, 0, sizeof pack);
+		pack.object_id = 1049;
+		pack.count = 0;
+		pack.cap = 8;
+		recv = belief_new(20, 20, 7);
+		expect(recv != NULL, "pack receiver");
+		drain_out(outbound.mem);
+		bus_bind(6, 1, 20, 3, 1);
+		bus_bind(7, 1, 20, 3, 1);
+		{
+			uint32_t login_type = 0;
+			uint64_t login_id = 0;
+			uint32_t sub_team = 0;
+
+			expect(pull_subscribe(outbound.mem, &login_type, &login_id, &sub_team) == 1,
+			       "pack subscribe");
+			expect(login_type == 1u && login_id == 20u && sub_team == 3u, "pack team");
+		}
+		expect(bus_publish(6, &win, cells, &obj, 1, &pub, 1, 40, 41, NULL, 0) == 0,
+		       "packless publish");
+		expect(bus_apply(7, recv, NULL, NULL) == 1, "cells arrive");
+		expect(wait_pull(outbound.mem, &got_type, &got_team, got, &got_n) == 1,
+		       "packless outbound");
+		if (got_n >= sizeof route) {
+			memcpy(&route, got, sizeof route);
+			expect(got_n == proto_msg_viewport_base(route.nobj), "packless length");
+		}
+		expect(bus_publish(6, &win, cells, &obj, 1, &pub, 1, 40, 41, &pack, 1) == 0,
+		       "pack publish");
+		expect(bus_apply(7, recv, NULL, NULL) == 1, "pack apply");
+		expect(wait_pull(outbound.mem, &got_type, &got_team, got, &got_n) == 1,
+		       "pack outbound");
+		expect(got_n >= sizeof route, "pack outbound length");
+		if (got_n >= sizeof route) {
+			memcpy(&route, got, sizeof route);
+			expect(proto_msg_viewport_ok(got, got_n, route.nobj, &npack, &held) == 0,
+			       "pack suffix");
+			expect(npack == 1 && held != NULL && held->object_id == 1049 &&
+				       held->count == 0 && held->cap == 8,
+			       "empty hall pack");
+		}
+		expect(bus_publish(6, &win, cells, &obj, 1, &pub, 1, 40, 41, &pack, 1) == 0,
+		       "same pack publish");
+		expect(bus_apply(7, recv, NULL, NULL) == 0, "identical pack apply");
+		expect(wait_pull(outbound.mem, &got_type, &got_team, got, &got_n) == 1,
+		       "drain identical publish");
+		bus_unbind(6);
+		bus_unbind(7);
+		{
+			uint32_t login_type = 0;
+			uint64_t login_id = 0;
+			uint32_t sub_team = 0;
+
+			expect(pull_subscribe(outbound.mem, &login_type, &login_id, &sub_team) == 1,
+			       "pack unbind");
+			expect(login_type == 1u && login_id == 20u && sub_team == 0u,
+			       "pack team cleared");
+		}
+		belief_free(recv);
 	}
 	bus_unbind(0);
 	{

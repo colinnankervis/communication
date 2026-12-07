@@ -37,7 +37,8 @@ int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 		const struct proto_map6_cell *cells,
 		const struct proto_map_object *objs, uint32_t nobj,
 		const struct proto_map6_pub *pubs, uint32_t npub,
-		uint64_t generation, uint64_t sim_tick);
+		uint64_t generation, uint64_t sim_tick,
+		const struct proto_msg_pack *packs, uint32_t npack);
 
 /* Merge queued viewports into this session's map. 1 when the
  * image changed, 0 when it did not, -1 when a viewport was unusable.
