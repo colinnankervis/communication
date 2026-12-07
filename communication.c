@@ -261,6 +261,10 @@ struct job_result {
 	char store_name[PROTO_USERNAME_MAX + 1u];
 	char spawn[64];
 	uint8_t belief_map;
+	/* Both player_profile coordinates set. Absolute world cell. */
+	uint8_t have_spawn;
+	int32_t world_x;
+	int32_t world_y;
 	uint8_t login_type;
 	uint64_t login_id;
 	uint32_t team_id;
@@ -979,6 +983,7 @@ static void fill_login_name(MYSQL *db, uint64_t user_id, struct job_result *resu
 /* 0 when the profile was applied, including a missing row.
  * -1 on a database error. A missing row leaves the name empty.
  * A bad name does not fail the login. spawn_len stays 0.
+ * Both coordinates set have_spawn. A null or only one set does not.
  */
 static int load_player_profile(MYSQL *db, uint64_t user_id, struct job_result *result)
 {
@@ -989,14 +994,19 @@ static int load_player_profile(MYSQL *db, uint64_t user_id, struct job_result *r
 	char name_null = 0;
 	unsigned char flag = 0;
 	char flag_null = 0;
+	int32_t spawn_x = 0;
+	int32_t spawn_y = 0;
+	char spawn_x_null = 1;
+	char spawn_y_null = 1;
 	MYSQL_BIND in;
-	MYSQL_BIND out[2];
+	MYSQL_BIND out[4];
 	int fetch;
 	int n;
 
 	result->identity_kind = (uint16_t)PROTO_IDENTITY_PLAYER;
 	n = snprintf(sql, sizeof sql,
-		"SELECT display_name, belief_map FROM `%s`.player_profile WHERE user_id = ?",
+		"SELECT display_name, belief_map, spawn_x, spawn_y FROM `%s`.player_profile "
+		"WHERE user_id = ?",
 		game_database);
 	if (n < 0 || (size_t)n >= sizeof sql)
 		return -1;
@@ -1023,6 +1033,12 @@ static int load_player_profile(MYSQL *db, uint64_t user_id, struct job_result *r
 	out[1].buffer = &flag;
 	out[1].is_unsigned = 1;
 	out[1].is_null = &flag_null;
+	out[2].buffer_type = MYSQL_TYPE_LONG;
+	out[2].buffer = &spawn_x;
+	out[2].is_null = &spawn_x_null;
+	out[3].buffer_type = MYSQL_TYPE_LONG;
+	out[3].buffer = &spawn_y;
+	out[3].is_null = &spawn_y_null;
 	if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_bind_result(st, out) != 0 ||
 	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
 		note("login: errno %d\n", mysql_stmt_errno(st));
@@ -1043,6 +1059,11 @@ static int load_player_profile(MYSQL *db, uint64_t user_id, struct job_result *r
 	take_name(result, name, name_len, name_null);
 	if (!flag_null && flag == 1)
 		result->belief_map = 1;
+	if (!spawn_x_null && !spawn_y_null) {
+		result->have_spawn = 1;
+		result->world_x = spawn_x;
+		result->world_y = spawn_y;
+	}
 	return 0;
 }
 
@@ -3847,9 +3868,11 @@ static int enqueue_locked(struct proto_control_session *session, uint32_t sessio
 		slot.reserved1 = (uint32_t)annex;
 	}
 	leaf = actor_leaf(actor_id, caste);
-	/* An empty ENTER is admitted on leaf 0. Simulation redirects
-	 * the same command onto SIM_SPAWN_LEAF, which is also 0.
-	 * Coordinates in the spawn string stay on the published leaf.
+	/* spawn_len 0 is admitted on leaf 0, including a world
+	 * suggestion. Simulation redirects an empty enter onto
+	 * SIM_SPAWN_LEAF, which is also 0, and a suggestion onto
+	 * the leaf that holds that world cell. A local spawn
+	 * string stays on the published leaf.
 	 */
 	if (slot.action_id == (uint16_t)PROTO_ACTION_ENTER &&
 	    (enter == NULL || enter->spawn_len == 0))
@@ -5844,9 +5867,14 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 			struct proto_enter annex;
 
 			memset(&annex, 0, sizeof annex);
-			if (result.spawn_len > 0 && result.spawn_len <= 64) {
+			if (result.spawn_len > 0 && result.spawn_len <= 56) {
 				annex.spawn_len = result.spawn_len;
 				memcpy(annex.spawn, result.spawn, result.spawn_len);
+			}
+			if (result.have_spawn) {
+				annex.have_spawn = 1;
+				annex.world_x = result.world_x;
+				annex.world_y = result.world_y;
 			}
 			annex.identity_kind = result.identity_kind;
 			annex.family_id = 0;
