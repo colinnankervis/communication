@@ -227,6 +227,11 @@ struct conn_slot {
 		int32_t origin_x;
 		int32_t origin_y;
 		uint64_t origin_gen;
+		/* Leaf of the last successful copy that contained this
+		 * body. A failed copy of that leaf is not a death.
+		 */
+		int have_leaf;
+		uint32_t leaf;
 	} admitted[PROTO_ACTOR_CAP];
 	/* Player socket. One viewport, centered on that account. */
 	int have_origin;
@@ -289,8 +294,11 @@ static struct proto_control_region *control_region;
 /* One in-flight command this session has posted to a leaf queue.
  * leaf_sequence is the leaf seqlock at enqueue. A later even value
  * means that leaf published. resubmits counts wrong-leaf retries.
+ * CLAIM keeps one post until it is applied. A batch for every
+ * actor has to fit beside that post. Cap 16 filled on the claim,
+ * the next batch was queue-full, and that closed the socket.
  */
-#define COMM_POST_CAP 16
+#define COMM_POST_CAP 32
 #define COMM_RESUBMIT_MAX 4
 struct comm_post {
 	int live;
@@ -2415,11 +2423,18 @@ static int send_roster(int fd, uint32_t op, uint64_t actor_id, uint64_t object_i
 	return send_view(fd, (uint16_t)PROTO_VIEW_ROSTER, &body, (uint32_t)sizeof body);
 }
 
+static void session_lock_note(uint32_t session_index, uint64_t actor);
+static void session_lock_forget(uint32_t session_index, uint64_t actor);
+
 /* Births for this caste that are not yet admitted, then deaths for
  * admitted objects missing from this image. A free slot is the
  * lowest empty index. Death clears that index and leaves the rest.
+ * object_leaf[i] is the leaf world[i] was copied from. failed_mask
+ * bits are present leaves whose copy did not return. Absence from
+ * one of those leaves is not a death.
  */
-static int emit_roster(int fd, int slot, const struct proto_map_object *objects, uint32_t count)
+static int emit_roster(int fd, int slot, const struct proto_map_object *objects,
+		       const uint32_t *object_leaf, uint32_t count, uint32_t failed_mask)
 {
 	struct conn_slot *c;
 	uint8_t live[PROTO_ACTOR_CAP];
@@ -2454,9 +2469,16 @@ static int emit_roster(int fd, int slot, const struct proto_map_object *objects,
 				uint64_t prev = c->admitted[i].actor_id;
 
 				c->admitted[i].actor_id = obj->actor_id;
-				if (prev != obj->actor_id)
+				if (prev != obj->actor_id) {
 					bus_clear_actor((uint32_t)slot, prev);
+					session_lock_forget((uint32_t)slot, prev);
+				}
 				bus_note_actor((uint32_t)slot, obj->actor_id);
+				session_lock_note((uint32_t)slot, obj->actor_id);
+			}
+			if (object_leaf != NULL) {
+				c->admitted[i].have_leaf = 1;
+				c->admitted[i].leaf = object_leaf[o];
 			}
 			live[i] = 1;
 			have = 1;
@@ -2471,17 +2493,38 @@ static int emit_roster(int fd, int slot, const struct proto_map_object *objects,
 		c->admitted[free_i].object_id = obj->object_id;
 		c->admitted[free_i].actor_id = obj->actor_id;
 		bus_note_actor((uint32_t)slot, obj->actor_id);
+		session_lock_note((uint32_t)slot, obj->actor_id);
 		c->admitted[free_i].have_origin = 0;
 		c->admitted[free_i].origin_x = 0;
 		c->admitted[free_i].origin_y = 0;
 		c->admitted[free_i].origin_gen = 0;
+		c->admitted[free_i].have_leaf = 0;
+		c->admitted[free_i].leaf = 0;
+		if (object_leaf != NULL) {
+			c->admitted[free_i].have_leaf = 1;
+			c->admitted[free_i].leaf = object_leaf[o];
+		}
 		live[free_i] = 1;
 	}
 	n = 0;
 	for (i = 0; i < PROTO_ACTOR_CAP; i++) {
+		int suppress = 0;
+
 		if (c->admitted[i].actor_id == 0)
 			continue;
 		if (live[i]) {
+			n++;
+			continue;
+		}
+		if (c->admitted[i].have_leaf) {
+			uint32_t leaf = c->admitted[i].leaf;
+
+			if (leaf < 32u && (failed_mask & (1u << leaf)) != 0)
+				suppress = 1;
+		} else if (failed_mask != 0) {
+			suppress = 1;
+		}
+		if (suppress) {
 			n++;
 			continue;
 		}
@@ -2489,12 +2532,15 @@ static int emit_roster(int fd, int slot, const struct proto_map_object *objects,
 				c->admitted[i].object_id) != 0)
 			return -1;
 		bus_clear_actor((uint32_t)slot, c->admitted[i].actor_id);
+		session_lock_forget((uint32_t)slot, c->admitted[i].actor_id);
 		c->admitted[i].actor_id = 0;
 		c->admitted[i].object_id = 0;
 		c->admitted[i].have_origin = 0;
 		c->admitted[i].origin_x = 0;
 		c->admitted[i].origin_y = 0;
 		c->admitted[i].origin_gen = 0;
+		c->admitted[i].have_leaf = 0;
+		c->admitted[i].leaf = 0;
 	}
 	c->admitted_n = n;
 	return 0;
@@ -2516,11 +2562,165 @@ static int seq_hidden(int slot, uint64_t seq)
 	return 0;
 }
 
-/* RESULT frames for this observer. A unit result goes only to the
- * socket that admitted that actor. A player result stays on the
- * account.
+/* Seqs already in the image when this socket claimed its seat.
+ * A result at or under the floor is not replayed. sent_seq is the
+ * prefix this socket has been handed since then, one leaf at a
+ * time. The ring is the published keep, so a seq still in the
+ * image is still remembered.
  */
-static int send_ruleset6_results(int fd, int slot, const unsigned char *image,
+static uint64_t result_floor[PROTO_CONTROL_REGION_SESSION_CAP][PROTO_SCAFFOLD_LEAVES];
+static uint64_t sent_seq[PROTO_CONTROL_REGION_SESSION_CAP][PROTO_SCAFFOLD_LEAVES][PROTO_MAP6_RESULT_KEEP];
+static uint8_t sent_n[PROTO_CONTROL_REGION_SESSION_CAP][PROTO_SCAFFOLD_LEAVES];
+static uint8_t sent_i[PROTO_CONTROL_REGION_SESSION_CAP][PROTO_SCAFFOLD_LEAVES];
+
+static void result_ring_clear(int slot)
+{
+	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return;
+	memset(result_floor[slot], 0, sizeof result_floor[slot]);
+	memset(sent_seq[slot], 0, sizeof sent_seq[slot]);
+	memset(sent_n[slot], 0, sizeof sent_n[slot]);
+	memset(sent_i[slot], 0, sizeof sent_i[slot]);
+}
+
+static int result_was_sent(int slot, uint32_t leaf, uint64_t seq)
+{
+	uint8_t n;
+	uint8_t i;
+
+	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP ||
+	    leaf >= PROTO_SCAFFOLD_LEAVES || seq == 0)
+		return 0;
+	n = sent_n[slot][leaf];
+	for (i = 0; i < n && i < PROTO_MAP6_RESULT_KEEP; i++) {
+		if (sent_seq[slot][leaf][i] == seq)
+			return 1;
+	}
+	return 0;
+}
+
+static void result_mark_sent(int slot, uint32_t leaf, uint64_t seq)
+{
+	uint8_t n;
+	uint8_t at;
+
+	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP ||
+	    leaf >= PROTO_SCAFFOLD_LEAVES || seq == 0)
+		return;
+	if (result_was_sent(slot, leaf, seq))
+		return;
+	n = sent_n[slot][leaf];
+	if (n < PROTO_MAP6_RESULT_KEEP) {
+		sent_seq[slot][leaf][n] = seq;
+		sent_n[slot][leaf] = (uint8_t)(n + 1u);
+		return;
+	}
+	at = sent_i[slot][leaf];
+	if (at >= PROTO_MAP6_RESULT_KEEP)
+		at = 0;
+	sent_seq[slot][leaf][at] = seq;
+	sent_i[slot][leaf] = (uint8_t)((at + 1u) % PROTO_MAP6_RESULT_KEEP);
+}
+
+/* The newest seq already published on this leaf. Later commands
+ * sit above it. A leaf that cannot be copied keeps floor 0.
+ */
+static void prime_result_floor(int slot)
+{
+	const struct proto_scaffold_mem_hdr *hdr;
+	uint32_t leaf;
+
+	result_ring_clear(slot);
+	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return;
+	if (scaffold_base == NULL ||
+	    scaffold_hdr(scaffold_base, scaffold_bytes, &hdr) != 0)
+		return;
+	for (leaf = 0; leaf < hdr->leaf_count && leaf < PROTO_SCAFFOLD_LEAVES; leaf++) {
+		unsigned char *image = NULL;
+		size_t n = 0;
+		const struct proto_map6_chunk *m6;
+		const struct proto_map6_tail *tail;
+		const struct proto_map6_pub *pubs;
+		const struct proto_map6_result *results;
+		uint32_t r;
+		uint64_t max_seq = 0;
+
+		if (scaffold_copy_leaf(scaffold_base, scaffold_bytes, leaf, 1, &image, &n) != 0)
+			continue;
+		m6 = (const struct proto_map6_chunk *)image;
+		if (m6->magic != PROTO_MAP6_MAGIC || m6->cell_count == 0 ||
+		    m6->cell_count > PROTO_MAP6_CELL_CAP ||
+		    n < proto_map6_image_bytes(m6->cell_count)) {
+			free(image);
+			continue;
+		}
+		tail = image_tail(image, (const struct proto_map_chunk *)m6);
+		if (tail->result_count > PROTO_MAP6_RESULT_CAP ||
+		    tail->pub_count > PROTO_MAP6_OBJECT_CAP) {
+			free(image);
+			continue;
+		}
+		pubs = (const struct proto_map6_pub *)(tail + 1);
+		results = (const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
+		for (r = 0; r < tail->result_count; r++) {
+			if (results[r].seq > max_seq)
+				max_seq = results[r].seq;
+		}
+		result_floor[slot][leaf] = max_seq;
+		free(image);
+	}
+}
+
+/* This image still shows the unit, including the publish that
+ * births it back onto the roster. Admission is updated after
+ * results are sent.
+ */
+static int image_shows_unit(const unsigned char *image, const struct proto_map6_chunk *chunk,
+			    uint32_t caste, uint64_t actor)
+{
+	const struct proto_map_object *objs;
+	size_t off;
+	uint32_t n;
+	uint32_t i;
+
+	if (image == NULL || chunk == NULL || caste == 0 || actor == 0)
+		return 0;
+	if (chunk->cell_count == 0 || chunk->cell_count > PROTO_MAP6_CELL_CAP ||
+	    chunk->object_count > PROTO_MAP6_OBJECT_CAP)
+		return 0;
+	off = sizeof *chunk + (size_t)chunk->cell_count * sizeof(struct proto_map6_cell);
+	objs = (const struct proto_map_object *)(image + off);
+	n = chunk->object_count;
+	for (i = 0; i < n; i++) {
+		if (objs[i].actor_id == actor && objs[i].caste_id == caste)
+			return 1;
+	}
+	return 0;
+}
+
+static int result_for_socket(int slot, const unsigned char *image,
+			     const struct proto_map6_chunk *chunk, uint64_t actor,
+			     uint64_t observer)
+{
+	if (actor >= PROTO_UNIT_ACTOR_BASE) {
+		if (admitted_actor(slot, actor))
+			return 1;
+		if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+			return 0;
+		if (!conns[slot].agent || !conns[slot].registered)
+			return 0;
+		return image_shows_unit(image, chunk, conns[slot].caste_id, actor);
+	}
+	return actor == observer;
+}
+
+/* RESULT frames for this observer. A unit result goes to the socket
+ * that admitted that actor, or that this image is about to admit.
+ * A player result stays on the account. A seq at or under the login
+ * floor, or already sent, is not repeated.
+ */
+static int send_ruleset6_results(int fd, int slot, uint32_t leaf, const unsigned char *image,
 				 const struct proto_map_chunk *chunk, uint64_t observer)
 {
 	const struct proto_map6_tail *tail;
@@ -2542,10 +2742,13 @@ static int send_ruleset6_results(int fd, int slot, const unsigned char *image,
 
 		if (seq_hidden(slot, results[i].seq))
 			continue;
-		if (results[i].actor_id >= PROTO_UNIT_ACTOR_BASE) {
-			if (!admitted_actor(slot, results[i].actor_id))
-				continue;
-		} else if (results[i].actor_id != observer)
+		if (slot >= 0 && leaf < PROTO_SCAFFOLD_LEAVES && results[i].seq != 0 &&
+		    results[i].seq <= result_floor[slot][leaf])
+			continue;
+		if (result_was_sent(slot, leaf, results[i].seq))
+			continue;
+		if (!result_for_socket(slot, image, (const struct proto_map6_chunk *)chunk,
+				       results[i].actor_id, observer))
 			continue;
 		memset(&body, 0, sizeof body);
 		body.seq = results[i].seq;
@@ -2573,6 +2776,7 @@ static int send_ruleset6_results(int fd, int slot, const unsigned char *image,
 					       &echo);
 			if (send_view(fd, PROTO_VIEW_REJECT, &rej, (uint32_t)sizeof rej) != 0)
 				return -1;
+			result_mark_sent(slot, leaf, results[i].seq);
 			continue;
 		}
 		if (results[i].token_len > 0) {
@@ -2607,6 +2811,7 @@ static int send_ruleset6_results(int fd, int slot, const unsigned char *image,
 		}
 		if (send_view(fd, PROTO_VIEW_RESULT, &body, (uint32_t)sizeof body) != 0)
 			return -1;
+		result_mark_sent(slot, leaf, results[i].seq);
 	}
 	return 0;
 }
@@ -3096,10 +3301,12 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 	const struct proto_scaffold_mem_hdr *hdr;
 	struct held_leaf held[PROTO_SCAFFOLD_LEAVES];
 	struct proto_map_object *world = NULL;
+	uint32_t *world_leaf = NULL;
 	uint64_t actors[PROTO_ACTOR_CAP];
 	uint32_t nheld = 0;
 	uint32_t nworld = 0;
 	uint32_t nactors = 0;
+	uint32_t failed_mask = 0;
 	uint32_t i;
 	int caste = 0;
 	int dirty = 0;
@@ -3119,11 +3326,19 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 		unsigned char *image = NULL;
 		size_t n = 0;
 		int full = 1;
+		uint32_t present = 0;
 
+		if (scaffold_leaf_meta(scaffold_base, scaffold_bytes, i, NULL, &present, NULL) != 0)
+			continue;
+		if (present != 1u)
+			continue;
 		if (scaffold_copy_leaf(scaffold_base, scaffold_bytes, i, 1, &image, &n) != 0) {
 			full = 0;
-			if (scaffold_copy_leaf(scaffold_base, scaffold_bytes, i, 0, &image, &n) != 0)
+			if (scaffold_copy_leaf(scaffold_base, scaffold_bytes, i, 0, &image, &n) != 0) {
+				if (i < 32u)
+					failed_mask |= 1u << i;
 				continue;
+			}
 		}
 		held[nheld].index = i;
 		held[nheld].full = full;
@@ -3133,12 +3348,15 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 					 &held[nheld].oy) != 0) {
 			free(image);
 			held[nheld].image = NULL;
+			if (i < 32u)
+				failed_mask |= 1u << i;
 			continue;
 		}
 		nheld++;
 	}
 	world = calloc(PROTO_MAP6_OBJECT_CAP, sizeof *world);
-	if (world == NULL)
+	world_leaf = calloc(PROTO_MAP6_OBJECT_CAP, sizeof *world_leaf);
+	if (world == NULL || world_leaf == NULL)
 		goto out;
 	for (i = 0; i < nheld; i++) {
 		const struct proto_map_object *objs;
@@ -3151,6 +3369,7 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 			world[nworld] = objs[o];
 			world[nworld].x += held[i].ox;
 			world[nworld].y += held[i].oy;
+			world_leaf[nworld] = held[i].index;
 			nworld++;
 		}
 	}
@@ -3160,12 +3379,12 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 	for (i = 0; i < nheld; i++) {
 		if (!held[i].full)
 			continue;
-		if (send_ruleset6_results(fd, slot, held[i].image,
+		if (send_ruleset6_results(fd, slot, held[i].index, held[i].image,
 					  (const struct proto_map_chunk *)held[i].image,
 					  observer) != 0)
 			goto out;
 	}
-	if (emit_roster(fd, slot, world, nworld) != 0)
+	if (emit_roster(fd, slot, world, world_leaf, nworld, failed_mask) != 0)
 		goto out;
 	if (caste) {
 		for (i = 0; i < PROTO_ACTOR_CAP; i++) {
@@ -3250,6 +3469,14 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 				free(pack);
 				goto out;
 			}
+			/* A missed copy of every present leaf reports
+			 * world_gen 0. Publishing that clears a map
+			 * whose generation is already known.
+			 */
+			if (win.world_gen == 0 && belief != NULL && belief_world_gen(belief) != 0)
+				continue;
+			if (belief != NULL)
+				belief_hold_terrain(belief, cells, PROTO_VIEW6_CELLS);
 			win.publisher = caste ? actors[i] : 0;
 			for (h = 0; h < nheld && nshown < PROTO_VIEW_MAX_OBJECTS; h++) {
 				const struct proto_map_object *objs;
@@ -3423,6 +3650,7 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 	rc = 0;
 out:
 	free(world);
+	free(world_leaf);
 	held_free(held, nheld);
 	return rc;
 }
@@ -3723,6 +3951,18 @@ static void post_clear(uint32_t session, uint32_t seq)
 	}
 }
 
+/* The next login reuses this session index. A post left live
+ * makes CLAIM fail, and that failure is logged as caste.
+ */
+static void post_session_clear(uint32_t session)
+{
+	if (session >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return;
+	memset(comm_posts[session], 0, sizeof comm_posts[session]);
+	memset(hidden_seq[session], 0, sizeof hidden_seq[session]);
+	hidden_n[session] = 0;
+}
+
 static struct comm_post *post_find(uint32_t session, uint32_t seq)
 {
 	uint32_t i;
@@ -3821,6 +4061,103 @@ static int leaf_drop(uint32_t leaf, int note_full)
 	return 1;
 }
 
+/* Living unit minds this session may command. session_id is the
+ * latest. The first PROTO_ACTOR_CAP slots remember the set.
+ * write_index stays 0, so these are not commands. Simulation
+ * find_session reads them to open the capability annex.
+ * Caller holds session->mu.
+ */
+static void session_note_actor(struct proto_control_session *session, uint64_t actor)
+{
+	uint32_t i;
+	int free_i = -1;
+
+	if (session == NULL || actor == 0)
+		return;
+	session->queue.session_id = actor;
+	for (i = 0; i < PROTO_ACTOR_CAP; i++) {
+		if (session->queue.slot[i].actor_id == actor)
+			return;
+		if (session->queue.slot[i].actor_id == 0 && free_i < 0)
+			free_i = (int)i;
+	}
+	if (free_i < 0)
+		return;
+	session->queue.slot[free_i].actor_id = actor;
+	session->queue.slot[free_i].action_id = 0;
+}
+
+static void session_forget_actor(struct proto_control_session *session, uint64_t actor)
+{
+	uint32_t i;
+	uint64_t keep = 0;
+
+	if (session == NULL || actor == 0)
+		return;
+	for (i = 0; i < PROTO_ACTOR_CAP; i++) {
+		if (session->queue.slot[i].actor_id == actor) {
+			session->queue.slot[i].actor_id = 0;
+			continue;
+		}
+		if (session->queue.slot[i].actor_id != 0)
+			keep = session->queue.slot[i].actor_id;
+	}
+	if (session->queue.session_id == actor)
+		session->queue.session_id = keep;
+}
+
+static void session_clear_actors(struct proto_control_session *session)
+{
+	uint32_t i;
+
+	if (session == NULL)
+		return;
+	for (i = 0; i < PROTO_ACTOR_CAP; i++)
+		session->queue.slot[i].actor_id = 0;
+	session->queue.session_id = 0;
+}
+
+static void session_lock_note(uint32_t session_index, uint64_t actor)
+{
+	struct proto_control_session *session;
+
+	if (control_region == NULL || session_index >= PROTO_CONTROL_REGION_SESSION_CAP ||
+	    actor == 0)
+		return;
+	session = &control_region->session[session_index];
+	if (pthread_mutex_lock(&session->mu) != 0)
+		return;
+	session_note_actor(session, actor);
+	pthread_mutex_unlock(&session->mu);
+}
+
+static void session_lock_forget(uint32_t session_index, uint64_t actor)
+{
+	struct proto_control_session *session;
+
+	if (control_region == NULL || session_index >= PROTO_CONTROL_REGION_SESSION_CAP ||
+	    actor == 0)
+		return;
+	session = &control_region->session[session_index];
+	if (pthread_mutex_lock(&session->mu) != 0)
+		return;
+	session_forget_actor(session, actor);
+	pthread_mutex_unlock(&session->mu);
+}
+
+static void session_lock_clear(uint32_t session_index)
+{
+	struct proto_control_session *session;
+
+	if (control_region == NULL || session_index >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return;
+	session = &control_region->session[session_index];
+	if (pthread_mutex_lock(&session->mu) != 0)
+		return;
+	session_clear_actors(session);
+	pthread_mutex_unlock(&session->mu);
+}
+
 /* Caller holds session->mu. Wakes the leaf owner after leaf[i].mu
  * is released. Does not signal work_pending or session->data.
  * 0 queued. 1 the ring or the post table is full and dropped was
@@ -3866,6 +4203,7 @@ static int enqueue_locked(struct proto_control_session *session, uint32_t sessio
 			return leaf_drop(leaf, 0);
 		}
 		slot.reserved1 = (uint32_t)annex;
+		session_note_actor(session, actor_id);
 	}
 	leaf = actor_leaf(actor_id, caste);
 	/* spawn_len 0 is admitted on leaf 0, including a world
@@ -4467,9 +4805,14 @@ static int gm_exchange(const struct proto_gm_admin *req, struct proto_gm_reply *
 	 PROTO_ACTOR_CAP * ((uint32_t)sizeof(struct proto_view_command_entry) + \
 			    PROTO_CAPABILITY_MAX))
 
+static int wait_applied(uint32_t session_index, uint32_t *seq_io);
+
 /* The frame header is already consumed. Every accepted entry is
  * queued under one session lock. Each one wakes its leaf owner.
  * A busy or unadmitted entry is rejected and the others still queue.
+ * Every accepted post except the last is applied here. The caller
+ * applies the last. A full table refuses the batch and leaves the
+ * socket open.
  */
 static int take_commands(int fd, uint32_t session, uint32_t nbytes, uint32_t *seq_out)
 {
@@ -4481,12 +4824,12 @@ static int take_commands(int fd, uint32_t session, uint32_t nbytes, uint32_t *se
 	uint32_t accepted = 0;
 	uint32_t last_seq = 0;
 	int blocked = 0;
-	int saw_full = 0;
 	enum { ROW_READY = 0, ROW_DENIED = 1, ROW_BUSY = 2, ROW_FULL = 3, ROW_BAD = 4 };
 	struct {
 		struct proto_action marker;
 		const uint8_t *text;
 		uint32_t text_n;
+		uint32_t seq;
 		int status;
 	} row[PROTO_ACTOR_CAP];
 
@@ -4576,7 +4919,6 @@ static int take_commands(int fd, uint32_t session, uint32_t nbytes, uint32_t *se
 				continue;
 			if (blocked) {
 				row[i].status = ROW_FULL;
-				saw_full = 1;
 				continue;
 			}
 			rc = enqueue_locked(sess, session, &row[i].marker, row[i].marker.actor_id, 1,
@@ -4584,11 +4926,11 @@ static int take_commands(int fd, uint32_t session, uint32_t nbytes, uint32_t *se
 			if (rc == 0) {
 				accepted++;
 				last_seq = seq;
+				row[i].seq = seq;
 			} else if (rc == 2)
 				row[i].status = ROW_BUSY;
 			else if (rc == 1) {
 				row[i].status = ROW_FULL;
-				saw_full = 1;
 				blocked = 1;
 			} else {
 				row[i].status = ROW_BAD;
@@ -4617,6 +4959,15 @@ static int take_commands(int fd, uint32_t session, uint32_t nbytes, uint32_t *se
 	}
 	free(raw);
 	if (accepted > 0) {
+		for (i = 0; i < hdr.count; i++) {
+			uint32_t one;
+
+			if (row[i].status != ROW_READY || row[i].seq == 0 || row[i].seq == last_seq)
+				continue;
+			one = row[i].seq;
+			if (wait_applied(session, &one) != 0)
+				return -1;
+		}
 		if (seq_out != NULL)
 			*seq_out = last_seq;
 		return TAKE_QUEUED;
@@ -4625,8 +4976,6 @@ static int take_commands(int fd, uint32_t session, uint32_t nbytes, uint32_t *se
 		if (row[i].status == ROW_BAD)
 			return -1;
 	}
-	if (saw_full)
-		return -1;
 	return TAKE_REFUSED;
 }
 
@@ -4842,8 +5191,10 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 		queued = enqueue_command(session, &marker, actor, caste, NULL, text, text_n, 0,
 					 seq_out);
 		if (queued == 1) {
-			send_reject(fd, PROTO_VIEW_REJECT_QUEUE_FULL, marker.action_id, &marker);
-			return -1;
+			if (send_reject(fd, PROTO_VIEW_REJECT_QUEUE_FULL, marker.action_id,
+					&marker) != 0)
+				return -1;
+			return TAKE_REFUSED;
 		}
 		if (queued == 2) {
 			if (send_reject(fd, PROTO_VIEW_REJECT_BUSY, marker.action_id, &marker) != 0)
@@ -4908,8 +5259,10 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 	} else
 		queued = enqueue_command(session, &cmd.action, actor, 0, NULL, NULL, 0, 0, seq_out);
 	if (queued == 1) {
-		send_reject(fd, PROTO_VIEW_REJECT_QUEUE_FULL, cmd.action.action_id, &cmd.action);
-		return -1;
+		if (send_reject(fd, PROTO_VIEW_REJECT_QUEUE_FULL, cmd.action.action_id,
+				&cmd.action) != 0)
+			return -1;
+		return TAKE_REFUSED;
 	}
 	if (queued == 2) {
 		if (send_reject(fd, PROTO_VIEW_REJECT_BUSY, cmd.action.action_id, &cmd.action) != 0)
@@ -5144,6 +5497,7 @@ static int claim_slot(int fd, const struct job_result *result)
 			       (size_t)result->roster_n * sizeof result->roster[0]);
 		}
 		pthread_mutex_unlock(&conn_mu);
+		prime_result_floor((int)i);
 		return (int)i;
 	}
 	pthread_mutex_unlock(&conn_mu);
@@ -5182,8 +5536,12 @@ static void release_slot(int slot)
 		memset(conns[slot].display_name, 0, sizeof conns[slot].display_name);
 	}
 	pthread_mutex_unlock(&conn_mu);
-	if (slot >= 0)
+	if (slot >= 0) {
+		result_ring_clear(slot);
+		session_lock_clear((uint32_t)slot);
+		post_session_clear((uint32_t)slot);
 		bus_unbind((uint32_t)slot);
+	}
 }
 
 /* An error on the way out does not replace a reason the idle
@@ -5916,11 +6274,10 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
-		/* The player has no login image. Teammate windows can
-		 * follow the first observation. An agent still waits
-		 * for its map request.
+		/* Neither session has a login image. Teammate windows
+		 * follow the first observation.
 		 */
-		if (!result.agent && belief != NULL)
+		if (belief != NULL)
 			share.live = 1;
 		for (;;) {
 			struct pollfd pfd;
@@ -6034,7 +6391,7 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
-		if (!result.agent && belief != NULL)
+		if (belief != NULL)
 			share.live = 1;
 		while ((rd = read_full(fd, &sink, 1)) == 0)
 			continue;
@@ -6645,6 +7002,120 @@ static int peer_send(int fd, uint16_t action, uint64_t actor, uint64_t target, u
 	return 0;
 }
 
+static int roster_readable(int fd)
+{
+	struct pollfd p;
+
+	memset(&p, 0, sizeof p);
+	p.fd = fd;
+	p.events = POLLIN;
+	if (poll(&p, 1, 0) < 0)
+		return -1;
+	return (p.revents & POLLIN) != 0;
+}
+
+static void roster_reset(int slot, uint32_t caste)
+{
+	memset(&conns[slot], 0, sizeof conns[slot]);
+	conns[slot].on = 1;
+	conns[slot].agent = 1;
+	conns[slot].registered = 1;
+	conns[slot].caste_id = caste;
+}
+
+static void roster_expect_quiet(int fd, const char *what)
+{
+	claim_expect(roster_readable(fd) == 0, what);
+}
+
+static void roster_expect_op(int fd, uint32_t op, uint64_t actor, uint64_t object, const char *what)
+{
+	struct proto_frame frame;
+	struct proto_view_roster body;
+
+	claim_expect(read_all(fd, &frame, sizeof frame) == 0, what);
+	claim_expect(frame.type == (uint16_t)PROTO_VIEW_ROSTER &&
+			     frame.nbytes == (uint32_t)sizeof body,
+		     what);
+	claim_expect(read_all(fd, &body, sizeof body) == 0, what);
+	claim_expect(body.op == op && body.actor_id == actor && body.object_id == object, what);
+}
+
+/* A missed copy of the leaf that held the body is not a death.
+ * A copy that succeeded still is. A body in the merged list is born
+ * and records that leaf even when some other leaf failed.
+ */
+static void roster_copy_cases(void)
+{
+	const int slot = 2;
+	const uint32_t caste = 4;
+	const uint64_t actor = PROTO_UNIT_ACTOR_BASE + 9ull;
+	const uint64_t object = 1037;
+	struct proto_map_object born;
+	uint32_t born_leaf = 12;
+	int sv[2];
+
+	sv[0] = -1;
+	sv[1] = -1;
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+		claim_expect(0, "roster socketpair");
+		return;
+	}
+
+	roster_reset(slot, caste);
+	conns[slot].admitted[0].actor_id = actor;
+	conns[slot].admitted[0].object_id = object;
+	conns[slot].admitted[0].have_leaf = 1;
+	conns[slot].admitted[0].leaf = 0;
+	claim_expect(emit_roster(sv[0], slot, NULL, NULL, 0, 1u << 0) == 0, "missed leaf");
+	roster_expect_quiet(sv[1], "missed leaf stays quiet");
+	claim_expect(conns[slot].admitted[0].actor_id == actor && conns[slot].admitted_n == 1,
+		     "missed leaf keeps the actor");
+
+	roster_reset(slot, caste);
+	conns[slot].admitted[0].actor_id = actor;
+	conns[slot].admitted[0].object_id = object;
+	conns[slot].admitted[0].have_leaf = 1;
+	conns[slot].admitted[0].leaf = 0;
+	claim_expect(emit_roster(sv[0], slot, NULL, NULL, 0, 0) == 0, "copied leaf");
+	roster_expect_op(sv[1], PROTO_ROSTER_DEATH, actor, object, "copied leaf deaths");
+	claim_expect(conns[slot].admitted[0].actor_id == 0 && conns[slot].admitted[0].have_leaf == 0,
+		     "copied leaf clears the slot");
+
+	roster_reset(slot, caste);
+	conns[slot].admitted[0].actor_id = actor;
+	conns[slot].admitted[0].object_id = object;
+	conns[slot].admitted[0].have_leaf = 1;
+	conns[slot].admitted[0].leaf = 0;
+	claim_expect(emit_roster(sv[0], slot, NULL, NULL, 0, 1u << 1) == 0, "other leaf failed");
+	roster_expect_op(sv[1], PROTO_ROSTER_DEATH, actor, object, "other leaf still deaths");
+	claim_expect(conns[slot].admitted[0].actor_id == 0, "other leaf clears the slot");
+
+	roster_reset(slot, caste);
+	conns[slot].admitted[0].actor_id = actor;
+	conns[slot].admitted[0].object_id = object;
+	claim_expect(emit_roster(sv[0], slot, NULL, NULL, 0, 1u << 3) == 0, "unstamped");
+	roster_expect_quiet(sv[1], "unstamped stays quiet");
+	claim_expect(conns[slot].admitted[0].actor_id == actor, "unstamped keeps the actor");
+
+	roster_reset(slot, caste);
+	memset(&born, 0, sizeof born);
+	born.object_id = object;
+	born.actor_id = actor;
+	born.caste_id = caste;
+	claim_expect(emit_roster(sv[0], slot, &born, &born_leaf, 1, 1u << 0) == 0,
+		     "birth during a miss");
+	roster_expect_op(sv[1], PROTO_ROSTER_BIRTH, actor, object, "birth during a miss");
+	claim_expect(conns[slot].admitted[0].actor_id == actor &&
+			     conns[slot].admitted[0].have_leaf == 1 &&
+			     conns[slot].admitted[0].leaf == 12,
+		     "birth records the leaf");
+
+	close(sv[0]);
+	close(sv[1]);
+	memset(&conns[slot], 0, sizeof conns[slot]);
+}
+
 int main(void)
 {
 	struct proto_control_region *region;
@@ -6714,6 +7185,7 @@ int main(void)
 		     "reject not allowed");
 	close(sv[0]);
 	close(sv[1]);
+	roster_copy_cases();
 	free(region);
 	if (claim_fails != 0) {
 		fprintf(stderr, "%d failed\n", claim_fails);

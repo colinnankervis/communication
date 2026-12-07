@@ -182,6 +182,11 @@ uint64_t belief_generation(const struct belief_map *map)
 	return map == NULL ? 0u : map->generation;
 }
 
+uint64_t belief_world_gen(const struct belief_map *map)
+{
+	return map == NULL ? 0u : map->world_gen;
+}
+
 uint64_t belief_sim_tick(const struct belief_map *map)
 {
 	return map == NULL ? 0u : map->sim_tick;
@@ -972,6 +977,11 @@ static int merge_leaves(struct belief_map *map, const struct proto_view6_window 
 		return -1;
 	if (nobjs > 0 && objs == NULL)
 		return -1;
+	/* scaffold_world_gen returns 0 when no present leaf copied.
+	 * That is not a new world.
+	 */
+	if (win->world_gen == 0 && map->world_gen != 0)
+		return 0;
 	if (win->world_gen != map->world_gen) {
 		leaves_reset(map);
 		map->world_gen = win->world_gen;
@@ -1005,6 +1015,8 @@ static int merge_leaves(struct belief_map *map, const struct proto_view6_window 
 			changed = 1;
 		leaf = &map->leaves[idx];
 		dst = &leaf->cells[(uint32_t)ly * map->side + (uint32_t)lx];
+		if (cells[i].terrain_id == 0 && dst->terrain_id != 0)
+			continue;
 		if (dst->terrain_id != cells[i].terrain_id || dst->flags != cells[i].flags ||
 		    dst->watermark != cells[i].watermark) {
 			dst->terrain_id = cells[i].terrain_id;
@@ -2044,6 +2056,51 @@ static int copy_pub_name(struct belief_map *map, uint32_t index,
 	return 1;
 }
 
+static const struct proto_map6_cell *known_terrain(const struct belief_map *map, int32_t x,
+						    int32_t y)
+{
+	if (map->leaf_mode) {
+		int32_t world = (int32_t)map->side * (int32_t)map->leaves_wide;
+		int32_t wx = wrap_axis(x, world);
+		int32_t wy = wrap_axis(y, world);
+		int32_t lx = 0;
+		int32_t ly = 0;
+		int idx;
+		const struct belief_leaf *leaf;
+
+		idx = leaf_of_world(map, wx, wy, &lx, &ly);
+		if (idx < 0)
+			return NULL;
+		leaf = &map->leaves[idx];
+		if (!leaf->live || leaf->cells == NULL)
+			return NULL;
+		return &leaf->cells[(uint32_t)ly * map->side + (uint32_t)lx];
+	}
+	if (!on_world(map, x, y))
+		return NULL;
+	return &map->cells[(uint32_t)y * map->width + (uint32_t)x];
+}
+
+void belief_hold_terrain(struct belief_map *map, struct proto_map6_cell *cells, uint32_t ncells)
+{
+	uint32_t i;
+
+	if (map == NULL || cells == NULL)
+		return;
+	for (i = 0; i < ncells; i++) {
+		const struct proto_map6_cell *known;
+
+		if (cells[i].terrain_id != 0)
+			continue;
+		known = known_terrain(map, cells[i].x, cells[i].y);
+		if (known == NULL || known->terrain_id == 0)
+			continue;
+		cells[i].terrain_id = known->terrain_id;
+		cells[i].flags = known->flags;
+		cells[i].watermark = known->watermark;
+	}
+}
+
 int belief_merge(struct belief_map *map, const struct proto_view6_window *win,
 		 const struct proto_map6_cell *cells, uint32_t ncells,
 		 const struct proto_map_object *objs, uint32_t nobjs,
@@ -2060,6 +2117,8 @@ int belief_merge(struct belief_map *map, const struct proto_view6_window *win,
 		return -1;
 	if (nobjs > 0 && objs == NULL)
 		return -1;
+	if (win->world_gen == 0 && map->world_gen != 0)
+		return 0;
 	if (win->world_gen != map->world_gen) {
 		clear_memory(map);
 		map->world_gen = win->world_gen;
@@ -2073,6 +2132,8 @@ int belief_merge(struct belief_map *map, const struct proto_view6_window *win,
 			continue;
 		slot = (uint32_t)cells[i].y * map->width + (uint32_t)cells[i].x;
 		dst = &map->cells[slot];
+		if (cells[i].terrain_id == 0 && dst->terrain_id != 0)
+			continue;
 		if (dst->terrain_id != cells[i].terrain_id || dst->flags != cells[i].flags ||
 		    dst->watermark != cells[i].watermark) {
 			dst->terrain_id = cells[i].terrain_id;
