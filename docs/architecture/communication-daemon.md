@@ -67,10 +67,11 @@ Cells in a leaf image are leaf-local. The wire record is still one
 origin and 81 cells. Preview bytes are not sent and are not stored
 in belief. It receives actions and queues them on the leaf that
 publishes the actor, under that leaf's mutex, then wakes the worker
-named by the leaf's owner. An ENTER with no coordinates
-(`spawn_len` 0, or no annex) is posted on leaf 0. CLAIM and LEAVE
-with no published cell use leaf 0. An ENTER that carries coordinates
-uses the actor's published leaf. An observation that cannot find
+named by the leaf's owner. An ENTER with `spawn_len` 0, including
+a world suggestion (`have_spawn` 1), is posted on leaf 0. CLAIM and LEAVE
+with no published cell use leaf 0. An ENTER whose spawn string is
+set stays on the actor's published leaf. Simulation chooses the
+leaf for a world suggestion. An observation that cannot find
 the actor in a published leaf does not stitch or merge a window.
 A player sends no bundle until that leaf publishes. A caste with
 no located actor still sends an empty bundle. The ENTER annex, the capability annex, and the scan
@@ -106,11 +107,14 @@ daemon hashes the 32 raw key bytes with SHA-256 and compares the
 game's active-player table. A non-expiring row, or a row with no
 expiry, is a denial. It re-reads the role from `core` and attaches
 the role it found. The client does not name a database or a role.
-Before the connection row, it reads `player_profile.display_name`
-for that user. A missing row is a successful login with an empty
-HELLO name. `spawn_len` stays 0, and the simulation uses its first
-enterable cell. A database error on that read is a
-denial and does not write the connection. On success it logs the
+Before the connection row, it reads `player_profile` for
+`display_name`, `belief_map`, `spawn_x`, and `spawn_y`. A missing
+row is a successful login with an empty HELLO name and no
+suggestion. `spawn_len` stays 0. When both coordinates are set,
+they are copied onto the ENTER annex as one absolute world cell.
+A null, or only one of the two set, leaves the suggestion clear.
+An empty annex still plants on leaf 0. A database error on that
+read is a denial and does not write the connection. On success it logs the
 connection with `user_id` set and `agent_id` null. There is no
 `family_id`. The belief-map flag is read with that profile. HELLO
 still sends the display name. A player belief directory is
@@ -184,7 +188,8 @@ A free slot claims that session index. A player login, with a
 published map, queues ENTER for that account and waits until
 the simulation has applied it. Under the session mutex, and before
 the slot and `write_index` advance, it writes one `proto_enter`
-on that session. The annex carries the spawn string, the identity
+on that session. The annex carries the spawn string, `have_spawn`,
+`world_x`, `world_y`, the identity
 kind (player, agent, or family), and the wire actor id. Caste
 length and singleton stay 0. Script login does not `ENTER` and
 does not write `family_id`. A later
