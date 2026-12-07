@@ -53,15 +53,19 @@
  * read-write. map[0].nbytes is the scaffold length.
  * map[0].front_offset stays 0 and is not a cursor. This process
  * does not take map[0]'s rwlock. The snapshot is a 9×9 stitched
- * from the present leaves the window touches. Affordances, cargo,
- * and results come from the actor's leaf. The actions message is
- * the ruleset's legal_actions on that leaf. The ruleset is the
- * ruleset_name in --config. A missing key is refused.
- * ruleset6 offers W, A, S, and D when the published affordance
- * set contains that id. A command with one of those ids is queued
+ * from the present leaves the window touches. The observer cargo
+ * and results come from the actor's leaf. Hall and bag packs in
+ * that window follow the observer cargo. The actions message is
+ * legal_actions on the actor's leaf, with harvest, deposit,
+ * withdraw, and pickup taken from the stitched window. The ruleset
+ * is the ruleset_name in --config. A missing key is refused.
+ * ruleset6 offers W, A, S, and D when the stitched neighbor cell
+ * can take a body. A command with one of those ids is queued
  * on the leaf that publishes the actor. A cardinal absent from
- * that set is still queued when the wrapped step leaves that leaf
- * and the destination cell can take a body. A player command is stamped with the session
+ * that list is still queued when the wrapped step leaves that leaf
+ * and the destination cell can take a body. Harvest, deposit,
+ * withdraw, and pickup are queued when the stitched window offers
+ * that id. A player command is stamped with the session
  * account. A registered caste keeps the command's unit actor id when
  * that id was admitted. A memory agent keeps the session account.
  * A capability names its actor. A registered caste accepts that
@@ -2562,14 +2566,14 @@ static int seq_hidden(int slot, uint64_t seq)
 	return 0;
 }
 
-/* Seqs already in the image when this socket claimed its seat.
- * A result at or under the floor is not replayed. sent_seq is the
- * prefix this socket has been handed since then, one leaf at a
- * time. The ring is the published keep, so a seq still in the
- * image is still remembered.
+/* Results already published when this socket claimed its seat, and
+ * results handed to it since. One leaf at a time. A command's seq
+ * comes from the leaf that queued it, so the same number can name
+ * a different result on the leaf that applied it. The ring remembers
+ * the result. Login stamps every row then in the image, and a row
+ * that was not there is delivered once. Seq 0 is not a result.
  */
-static uint64_t result_floor[PROTO_CONTROL_REGION_SESSION_CAP][PROTO_SCAFFOLD_LEAVES];
-static uint64_t sent_seq[PROTO_CONTROL_REGION_SESSION_CAP][PROTO_SCAFFOLD_LEAVES][PROTO_MAP6_RESULT_KEEP];
+static uint64_t sent_id[PROTO_CONTROL_REGION_SESSION_CAP][PROTO_SCAFFOLD_LEAVES][PROTO_MAP6_RESULT_KEEP];
 static uint8_t sent_n[PROTO_CONTROL_REGION_SESSION_CAP][PROTO_SCAFFOLD_LEAVES];
 static uint8_t sent_i[PROTO_CONTROL_REGION_SESSION_CAP][PROTO_SCAFFOLD_LEAVES];
 
@@ -2577,53 +2581,101 @@ static void result_ring_clear(int slot)
 {
 	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP)
 		return;
-	memset(result_floor[slot], 0, sizeof result_floor[slot]);
-	memset(sent_seq[slot], 0, sizeof sent_seq[slot]);
+	memset(sent_id[slot], 0, sizeof sent_id[slot]);
 	memset(sent_n[slot], 0, sizeof sent_n[slot]);
 	memset(sent_i[slot], 0, sizeof sent_i[slot]);
 }
 
-static int result_was_sent(int slot, uint32_t leaf, uint64_t seq)
+static uint64_t result_key(const struct proto_map6_result *row)
 {
+	uint64_t h = 14695981039346656037ull;
+	uint32_t n;
+	uint32_t i;
+	const uint8_t *p;
+	size_t k;
+
+	if (row == NULL || row->seq == 0)
+		return 0;
+	p = (const uint8_t *)&row->seq;
+	for (k = 0; k < sizeof row->seq; k++) {
+		h ^= p[k];
+		h *= 1099511628211ull;
+	}
+	p = (const uint8_t *)&row->actor_id;
+	for (k = 0; k < sizeof row->actor_id; k++) {
+		h ^= p[k];
+		h *= 1099511628211ull;
+	}
+	p = (const uint8_t *)&row->target_id;
+	for (k = 0; k < sizeof row->target_id; k++) {
+		h ^= p[k];
+		h *= 1099511628211ull;
+	}
+	p = (const uint8_t *)&row->action_id;
+	for (k = 0; k < sizeof row->action_id; k++) {
+		h ^= p[k];
+		h *= 1099511628211ull;
+	}
+	p = (const uint8_t *)&row->result_code;
+	for (k = 0; k < sizeof row->result_code; k++) {
+		h ^= p[k];
+		h *= 1099511628211ull;
+	}
+	n = row->token_len;
+	if (n > PROTO_RESUME_TOKEN_MAX)
+		n = PROTO_RESUME_TOKEN_MAX;
+	for (i = 0; i < n; i++) {
+		h ^= row->resume_token[i];
+		h *= 1099511628211ull;
+	}
+	return h == 0 ? 1 : h;
+}
+
+static int result_was_sent(int slot, uint32_t leaf, const struct proto_map6_result *row)
+{
+	uint64_t key;
 	uint8_t n;
 	uint8_t i;
 
+	key = result_key(row);
 	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP ||
-	    leaf >= PROTO_SCAFFOLD_LEAVES || seq == 0)
+	    leaf >= PROTO_SCAFFOLD_LEAVES || key == 0)
 		return 0;
 	n = sent_n[slot][leaf];
 	for (i = 0; i < n && i < PROTO_MAP6_RESULT_KEEP; i++) {
-		if (sent_seq[slot][leaf][i] == seq)
+		if (sent_id[slot][leaf][i] == key)
 			return 1;
 	}
 	return 0;
 }
 
-static void result_mark_sent(int slot, uint32_t leaf, uint64_t seq)
+static void result_mark_sent(int slot, uint32_t leaf, const struct proto_map6_result *row)
 {
+	uint64_t key;
 	uint8_t n;
 	uint8_t at;
 
+	key = result_key(row);
 	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP ||
-	    leaf >= PROTO_SCAFFOLD_LEAVES || seq == 0)
+	    leaf >= PROTO_SCAFFOLD_LEAVES || key == 0)
 		return;
-	if (result_was_sent(slot, leaf, seq))
+	if (result_was_sent(slot, leaf, row))
 		return;
 	n = sent_n[slot][leaf];
 	if (n < PROTO_MAP6_RESULT_KEEP) {
-		sent_seq[slot][leaf][n] = seq;
+		sent_id[slot][leaf][n] = key;
 		sent_n[slot][leaf] = (uint8_t)(n + 1u);
 		return;
 	}
 	at = sent_i[slot][leaf];
 	if (at >= PROTO_MAP6_RESULT_KEEP)
 		at = 0;
-	sent_seq[slot][leaf][at] = seq;
+	sent_id[slot][leaf][at] = key;
 	sent_i[slot][leaf] = (uint8_t)((at + 1u) % PROTO_MAP6_RESULT_KEEP);
 }
 
-/* The newest seq already published on this leaf. Later commands
- * sit above it. A leaf that cannot be copied keeps floor 0.
+/* Stamp the rows already in each present leaf. A leaf that cannot
+ * be copied keeps an empty ring, so the next publish is delivered.
  */
 static void prime_result_floor(int slot)
 {
@@ -2644,7 +2696,6 @@ static void prime_result_floor(int slot)
 		const struct proto_map6_pub *pubs;
 		const struct proto_map6_result *results;
 		uint32_t r;
-		uint64_t max_seq = 0;
 
 		if (scaffold_copy_leaf(scaffold_base, scaffold_bytes, leaf, 1, &image, &n) != 0)
 			continue;
@@ -2663,11 +2714,8 @@ static void prime_result_floor(int slot)
 		}
 		pubs = (const struct proto_map6_pub *)(tail + 1);
 		results = (const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
-		for (r = 0; r < tail->result_count; r++) {
-			if (results[r].seq > max_seq)
-				max_seq = results[r].seq;
-		}
-		result_floor[slot][leaf] = max_seq;
+		for (r = 0; r < tail->result_count; r++)
+			result_mark_sent(slot, leaf, &results[r]);
 		free(image);
 	}
 }
@@ -2742,10 +2790,7 @@ static int send_ruleset6_results(int fd, int slot, uint32_t leaf, const unsigned
 
 		if (seq_hidden(slot, results[i].seq))
 			continue;
-		if (slot >= 0 && leaf < PROTO_SCAFFOLD_LEAVES && results[i].seq != 0 &&
-		    results[i].seq <= result_floor[slot][leaf])
-			continue;
-		if (result_was_sent(slot, leaf, results[i].seq))
+		if (result_was_sent(slot, leaf, &results[i]))
 			continue;
 		if (!result_for_socket(slot, image, (const struct proto_map6_chunk *)chunk,
 				       results[i].actor_id, observer))
@@ -2776,7 +2821,7 @@ static int send_ruleset6_results(int fd, int slot, uint32_t leaf, const unsigned
 					       &echo);
 			if (send_view(fd, PROTO_VIEW_REJECT, &rej, (uint32_t)sizeof rej) != 0)
 				return -1;
-			result_mark_sent(slot, leaf, results[i].seq);
+			result_mark_sent(slot, leaf, &results[i]);
 			continue;
 		}
 		if (results[i].token_len > 0) {
@@ -2811,7 +2856,7 @@ static int send_ruleset6_results(int fd, int slot, uint32_t leaf, const unsigned
 		}
 		if (send_view(fd, PROTO_VIEW_RESULT, &body, (uint32_t)sizeof body) != 0)
 			return -1;
-		result_mark_sent(slot, leaf, results[i].seq);
+		result_mark_sent(slot, leaf, &results[i]);
 	}
 	return 0;
 }
@@ -2832,155 +2877,366 @@ static int buf_add(struct bytebuf *b, const void *src, size_t n)
 	return 0;
 }
 
-static int send_actions(struct bytebuf *out, const struct proto_map_chunk *image,
-			uint64_t observer);
+struct stitch_row {
+	uint16_t action_id;
+	uint16_t target_count;
+	struct proto_afford_target targets[PROTO_MAP6_AFFORD_TARGETS];
+};
 
-/* Live prefix of the cache affordance block. Another actor's
- * entire DEPOSIT, KICK, DESTROY, CREATE, MODIFY_TERRAIN, PAUSE,
- * UNPAUSE, TRACE_MODE, and TRACE_TARGET action is omitted.
- * action_count is the number of action records written, then
- * those records. This daemon does not decide which of the
- * remaining targets are legal.
- */
-static int send_affords(struct bytebuf *out, const unsigned char *image,
-			const struct proto_map_chunk *chunk, uint64_t observer,
-			int32_t ox, int32_t oy)
+struct stitch_offers {
+	uint16_t count;
+	struct stitch_row rows[PROTO_MAP6_AFFORD_ACTIONS];
+};
+
+static int verb_cross(uint16_t id)
 {
-	const struct proto_map6_tail *tail;
-	const struct proto_map6_pub *pubs;
-	const struct proto_map6_result *results;
-	const struct proto_map6_affords *map;
-	struct proto_view_affords hdr;
-	uint8_t keep[PROTO_MAP6_AFFORD_ACTORS][PROTO_MAP6_AFFORD_ACTIONS];
-	uint16_t keep_n[PROTO_MAP6_AFFORD_ACTORS];
-	uint32_t actors = 0;
-	uint32_t a;
+	return id == (uint16_t)PROTO_ACTION_HARVEST || id == (uint16_t)PROTO_ACTION_DEPOSIT ||
+	       id == (uint16_t)PROTO_ACTION_WITHDRAW || id == (uint16_t)PROTO_ACTION_PICKUP;
+}
 
-	if (chunk->magic != PROTO_MAP6_MAGIC)
-		return -1;
-	tail = image_tail(image, chunk);
-	if (tail->pub_count > PROTO_MAP6_OBJECT_CAP || tail->result_count > PROTO_MAP6_RESULT_CAP)
-		return -1;
-	pubs = (const struct proto_map6_pub *)(tail + 1);
-	results = (const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
-	map = (const struct proto_map6_affords *)(results + PROTO_MAP6_RESULT_CAP);
-	if (map->actor_count > PROTO_MAP6_AFFORD_ACTORS)
-		return -1;
-	memset(keep, 0, sizeof keep);
-	memset(keep_n, 0, sizeof keep_n);
-	for (a = 0; a < map->actor_count; a++) {
-		const struct proto_map6_afford_actor *actor = &map->actors[a];
-		uint32_t i;
+static uint32_t replace_verbs(uint16_t *ids, uint32_t count, const struct stitch_offers *offers)
+{
+	uint16_t kept[PROTO_VIEW_MAX_ACTIONS];
+	uint32_t n = 0;
+	uint32_t i;
 
-		if (actor->action_count > PROTO_MAP6_AFFORD_ACTIONS)
-			return -1;
-		if (actor->actor_id != observer)
+	if (offers == NULL)
+		return count;
+	for (i = 0; i < count && n < PROTO_VIEW_MAX_ACTIONS; i++) {
+		if (verb_cross(ids[i]))
 			continue;
-		for (i = 0; i < actor->action_count; i++) {
-			const struct proto_map6_afford_action *act = &actor->actions[i];
-
-			if (act->target_count > PROTO_MAP6_AFFORD_TARGETS)
-				return -1;
-			keep[a][i] = 1;
-			keep_n[a]++;
-		}
-		if (keep_n[a] != 0)
-			actors++;
+		kept[n++] = ids[i];
 	}
-	memset(&hdr, 0, sizeof hdr);
-	hdr.actor_count = actors;
-	if (buf_add(out, &hdr, sizeof hdr) != 0)
-		return -1;
-	for (a = 0; a < map->actor_count; a++) {
-		const struct proto_map6_afford_actor *actor = &map->actors[a];
-		struct proto_view_afford_actor ahead;
-		uint32_t i;
-
-		if (keep_n[a] == 0)
+	for (i = 0; i < offers->count && n < PROTO_VIEW_MAX_ACTIONS; i++) {
+		if (!verb_cross(offers->rows[i].action_id))
 			continue;
-		memset(&ahead, 0, sizeof ahead);
-		ahead.actor_id = actor->actor_id;
-		ahead.action_count = keep_n[a];
-		if (buf_add(out, &ahead, sizeof ahead) != 0)
-			return -1;
-		for (i = 0; i < actor->action_count; i++) {
-			const struct proto_map6_afford_action *act = &actor->actions[i];
-			struct proto_view_afford_action ahdr;
-			uint32_t t;
+		kept[n++] = offers->rows[i].action_id;
+	}
+	if (n != 0)
+		memcpy(ids, kept, (size_t)n * sizeof *ids);
+	return n;
+}
 
-			if (!keep[a][i])
-				continue;
-			memset(&ahdr, 0, sizeof ahdr);
-			ahdr.action_id = act->action_id;
-			ahdr.target_count = act->target_count;
-			if (buf_add(out, &ahdr, sizeof ahdr) != 0)
-				return -1;
-			for (t = 0; t < act->target_count; t++) {
-				struct proto_afford_target tgt = act->targets[t];
+static const struct proto_map6_cargo_pack *
+pack_by_key(const struct proto_map6_cargo_pack *const *packs, uint32_t n, uint64_t key)
+{
+	uint32_t i;
 
-				/* Leaf images store local cells. The wire
-				 * target is that cell in world coordinates.
-				 */
-				tgt.x += ox;
-				tgt.y += oy;
-				if (buf_add(out, &tgt, sizeof tgt) != 0)
-					return -1;
-			}
+	for (i = 0; i < n; i++) {
+		if (packs[i] != NULL && packs[i]->account_id == key)
+			return packs[i];
+	}
+	return NULL;
+}
+
+static int near1(int32_t ax, int32_t ay, int32_t bx, int32_t by)
+{
+	int32_t dx = ax > bx ? ax - bx : bx - ax;
+	int32_t dy = ay > by ? ay - by : by - ay;
+
+	return dx <= 1 && dy <= 1;
+}
+
+static int cell_terrain(const struct proto_map6_cell *cells, int32_t x, int32_t y, uint32_t *out)
+{
+	uint32_t i;
+
+	for (i = 0; i < PROTO_VIEW6_CELLS; i++) {
+		if (cells[i].x == x && cells[i].y == y) {
+			*out = cells[i].terrain_id;
+			return 1;
 		}
 	}
 	return 0;
 }
 
-/* This observer's pack. Count 0 is the 16-byte header and no items.
- * Another account's pack is not written.
- */
-static int send_cargo(struct bytebuf *out, const unsigned char *image,
-		      const struct proto_map_chunk *chunk, uint64_t cargo_id)
+static int cell_taken(const struct proto_map_object *shown, uint32_t n, int32_t x, int32_t y,
+		      uint64_t self)
 {
-	const struct proto_map6_tail *tail;
-	const struct proto_map6_pub *pubs;
-	const struct proto_map6_result *results;
-	const struct proto_map6_affords *map;
-	const struct proto_map6_cargos *cargos;
-	const struct proto_map6_cargo_pack *pack = NULL;
-	struct proto_view_cargo hdr;
 	uint32_t i;
 
-	if (chunk->magic != PROTO_MAP6_MAGIC)
-		return -1;
-	tail = image_tail(image, chunk);
-	if (tail->pub_count > PROTO_MAP6_OBJECT_CAP || tail->result_count > PROTO_MAP6_RESULT_CAP)
-		return -1;
-	pubs = (const struct proto_map6_pub *)(tail + 1);
-	results = (const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
-	map = (const struct proto_map6_affords *)(results + PROTO_MAP6_RESULT_CAP);
-	cargos = (const struct proto_map6_cargos *)(map + 1);
-	if (cargos->pack_count > PROTO_MAP6_CARGO_PACKS)
-		return -1;
-	for (i = 0; i < cargos->pack_count; i++) {
-		const struct proto_map6_cargo_pack *one = &cargos->packs[i];
+	for (i = 0; i < n; i++) {
+		if (shown[i].object_id == self)
+			continue;
+		if ((shown[i].flags & (uint32_t)PROTO_OBJECT_CARRIED) != 0)
+			continue;
+		if (shown[i].x == x && shown[i].y == y)
+			return 1;
+	}
+	return 0;
+}
+
+static void push_row(struct stitch_offers *offers, uint16_t id, const struct proto_afford_target *tg,
+		     uint16_t n)
+{
+	struct stitch_row *row;
+
+	if (n == 0 || offers->count >= PROTO_MAP6_AFFORD_ACTIONS)
+		return;
+	if (n > PROTO_MAP6_AFFORD_TARGETS)
+		n = PROTO_MAP6_AFFORD_TARGETS;
+	row = &offers->rows[offers->count++];
+	memset(row, 0, sizeof *row);
+	row->action_id = id;
+	row->target_count = n;
+	memcpy(row->targets, tg, (size_t)n * sizeof *tg);
+}
+
+static void mark_target(struct proto_afford_target *tg)
+{
+	tg->entity_id = ~0ull;
+	tg->x = INT32_MIN;
+	tg->y = INT32_MIN;
+}
+
+static uint64_t actor_pack_key(const struct proto_map_object *self)
+{
+	if (self->actor_id >= PROTO_UNIT_ACTOR_BASE)
+		return self->actor_id;
+	if (self->object_id >= PROTO_PLAYER_OBJECT_BASE)
+		return self->object_id - PROTO_PLAYER_OBJECT_BASE;
+	return 0;
+}
+
+static uint64_t container_pack_key(const struct proto_map_object *obj)
+{
+	uint32_t kind = obj->designation_id;
+
+	if (kind == RULESET6_KIND_HALL || kind == RULESET6_KIND_BAG)
+		return proto_cargo_container_key(obj->object_id);
+	if (obj->object_id >= PROTO_PLAYER_OBJECT_BASE)
+		return obj->object_id - PROTO_PLAYER_OBJECT_BASE;
+	return obj->actor_id;
+}
+
+static int wire_container(uint32_t kind)
+{
+	return kind == RULESET6_KIND_HALL || kind == RULESET6_KIND_BAG ||
+	       kind == RULESET6_KIND_PLAYER || kind == RULESET6_KIND_DEAD_PLAYER ||
+	       kind == RULESET6_KIND_UNIT || kind == RULESET6_KIND_DEAD_UNIT;
+}
+
+/* Window coordinates are already unwrapped, so Chebyshev against the
+ * actor cell is the torus distance for anything the 9×9 shows.
+ * The four verbs are not gated on pause. Steps are.
+ */
+static void build_offers(const struct proto_map_object *self, int32_t cx, int32_t cy,
+			 uint32_t map_flags, const struct proto_map6_cell *cells,
+			 const struct proto_map_object *shown, const struct proto_map6_pub *pubs,
+			 uint32_t nshown, const struct proto_map6_cargo_pack *const *packs,
+			 uint32_t npacks, struct stitch_offers *out)
+{
+	static const int32_t step_dx[4] = {0, -1, 0, 1};
+	static const int32_t step_dy[4] = {1, 0, -1, 0};
+	static const uint16_t step_id[4] = {PROTO_ACTION_W, PROTO_ACTION_A, PROTO_ACTION_S,
+					    PROTO_ACTION_D};
+	struct proto_afford_target harvest_tg[PROTO_MAP6_AFFORD_TARGETS];
+	struct proto_afford_target deposit_tg[PROTO_MAP6_AFFORD_TARGETS];
+	struct proto_afford_target withdraw_tg[PROTO_MAP6_AFFORD_TARGETS];
+	struct proto_afford_target pickup_tg[PROTO_MAP6_AFFORD_TARGETS];
+	struct proto_afford_target drop_tg[PROTO_MAP6_AFFORD_TARGETS];
+	struct proto_afford_target one;
+	const struct proto_map6_cargo_pack *mine;
+	const struct proto_map6_cargo_pack *hall_pack = NULL;
+	uint16_t harvest_n = 0;
+	uint16_t deposit_n = 0;
+	uint16_t withdraw_n = 0;
+	uint16_t pickup_n = 0;
+	uint16_t drop_n = 0;
+	uint32_t boxes = 0;
+	uint32_t i;
+	int32_t hx = 0;
+	int32_t hy = 0;
+	int paused;
+	int gm;
+	int room;
+	int carrying;
+
+	memset(out, 0, sizeof *out);
+	if (self == NULL || cells == NULL)
+		return;
+	paused = (map_flags & (uint32_t)PROTO_MAP_PAUSED) != 0;
+	gm = (self->flags & (uint32_t)PROTO_OBJECT_GM) != 0;
+	mine = pack_by_key(packs, npacks, actor_pack_key(self));
+	room = mine != NULL && mine->cap > mine->count;
+	carrying = mine != NULL && mine->count > 0;
+	if (!paused || gm) {
+		for (i = 0; i < 4u; i++) {
+			uint32_t terrain = 0;
+			int32_t x = cx + step_dx[i];
+			int32_t y = cy + step_dy[i];
+
+			if (!cell_terrain(cells, x, y, &terrain))
+				continue;
+			if (terrain == 0 || terrain == PROTO_TERRAIN_WATER ||
+			    terrain == PROTO_TERRAIN_MOUNTAIN)
+				continue;
+			if (cell_taken(shown, nshown, x, y, self->object_id))
+				continue;
+			memset(&one, 0, sizeof one);
+			one.x = x;
+			one.y = y;
+			push_row(out, step_id[i], &one, 1);
+		}
+	}
+	for (i = 0; i < nshown; i++) {
+		const struct proto_map_object *obj = &shown[i];
+		uint32_t kind = obj->designation_id;
+		int32_t qty = INT32_MIN;
+
+		if ((obj->flags & (uint32_t)PROTO_OBJECT_CARRIED) != 0)
+			continue;
+		if (!near1(cx, cy, obj->x, obj->y))
+			continue;
+		if (pubs != NULL && i < nshown)
+			qty = pubs[i].quantity;
+		if (room && kind == RULESET6_KIND_DEER && qty > 0 &&
+		    harvest_n < PROTO_MAP6_AFFORD_TARGETS) {
+			harvest_tg[harvest_n].entity_id = obj->object_id;
+			harvest_tg[harvest_n].x = obj->x;
+			harvest_tg[harvest_n].y = obj->y;
+			harvest_n++;
+		}
+		if (room && kind != 0 && kind != RULESET6_KIND_HALL && obj->object_id != self->object_id &&
+		    pickup_n < PROTO_MAP6_AFFORD_TARGETS) {
+			pickup_tg[pickup_n].entity_id = obj->object_id;
+			pickup_tg[pickup_n].x = obj->x;
+			pickup_tg[pickup_n].y = obj->y;
+			pickup_n++;
+		}
+		if (kind == RULESET6_KIND_HALL || kind == RULESET6_KIND_BAG) {
+			boxes++;
+			hx = obj->x;
+			hy = obj->y;
+			hall_pack = pack_by_key(packs, npacks, proto_cargo_container_key(obj->object_id));
+		}
+		if (room && wire_container(kind) && obj->object_id != self->object_id) {
+			const struct proto_map6_cargo_pack *pack =
+				pack_by_key(packs, npacks, container_pack_key(obj));
+			uint32_t k;
+			uint32_t n;
+
+			if (pack == NULL || pack->count == 0)
+				continue;
+			n = pack->count;
+			if (n > PROTO_MAP6_CARGO_CAP)
+				n = PROTO_MAP6_CARGO_CAP;
+			for (k = 0; k < n && withdraw_n < PROTO_MAP6_AFFORD_TARGETS; k++) {
+				withdraw_tg[withdraw_n].entity_id = pack->items[k].object_id;
+				withdraw_tg[withdraw_n].x = obj->x;
+				withdraw_tg[withdraw_n].y = obj->y;
+				withdraw_n++;
+			}
+		}
+	}
+	if (carrying) {
+		uint32_t n = mine->count;
 		uint32_t k;
 
-		if (one->count > PROTO_MAP6_CARGO_CAP)
-			return -1;
-		for (k = 0; k < one->count; k++) {
-			if (one->items[k].name_len > PROTO_MAP6_NAME_MAX)
-				return -1;
+		if (n > PROTO_MAP6_CARGO_CAP)
+			n = PROTO_MAP6_CARGO_CAP;
+		for (k = 0; k < n && drop_n < PROTO_MAP6_AFFORD_TARGETS; k++) {
+			drop_tg[drop_n].entity_id = mine->items[k].object_id;
+			drop_tg[drop_n].x = 0;
+			drop_tg[drop_n].y = 0;
+			drop_n++;
 		}
-		if (pack == NULL && one->account_id == cargo_id)
-			pack = one;
+		if (boxes == 1 && hall_pack != NULL && hall_pack->count < hall_pack->cap) {
+			for (k = 0; k < n && deposit_n < PROTO_MAP6_AFFORD_TARGETS; k++) {
+				deposit_tg[deposit_n].entity_id = mine->items[k].object_id;
+				deposit_tg[deposit_n].x = hx;
+				deposit_tg[deposit_n].y = hy;
+				deposit_n++;
+			}
+		}
 	}
+	push_row(out, (uint16_t)PROTO_ACTION_HARVEST, harvest_tg, harvest_n);
+	push_row(out, (uint16_t)PROTO_ACTION_DEPOSIT, deposit_tg, deposit_n);
+	push_row(out, (uint16_t)PROTO_ACTION_WITHDRAW, withdraw_tg, withdraw_n);
+	if (gm) {
+		static const uint16_t gm_ids[] = {
+			PROTO_ACTION_KICK, PROTO_ACTION_DESTROY, PROTO_ACTION_DEATH,
+			PROTO_ACTION_SCAN, PROTO_ACTION_CREATE
+		};
+
+		mark_target(&one);
+		for (i = 0; i < 5u; i++)
+			push_row(out, gm_ids[i], &one, 1);
+		if (out->count < PROTO_MAP6_AFFORD_ACTIONS) {
+			struct proto_afford_target terrain_tg[PROTO_MAP6_AFFORD_TARGETS];
+			uint16_t tn = 0;
+			uint32_t terrain;
+
+			memset(terrain_tg, 0, sizeof terrain_tg);
+			for (terrain = PROTO_TERRAIN_WATER; terrain <= PROTO_TERRAIN_MOUNTAIN;
+			     terrain++) {
+				terrain_tg[tn].entity_id = terrain;
+				tn++;
+			}
+			push_row(out, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN, terrain_tg, tn);
+		}
+	}
+	push_row(out, (uint16_t)PROTO_ACTION_PICKUP, pickup_tg, pickup_n);
+	push_row(out, (uint16_t)PROTO_ACTION_DROP, drop_tg, drop_n);
+	if (gm && (map_flags & (uint32_t)PROTO_MAP_TRACE) != 0) {
+		mark_target(&one);
+		push_row(out, (uint16_t)PROTO_ACTION_TRACE_MODE, &one, 1);
+		push_row(out, (uint16_t)PROTO_ACTION_TRACE_TARGET, &one, 1);
+	}
+	if ((self->designation_id == RULESET6_KIND_PLAYER ||
+	     self->designation_id == RULESET6_KIND_DEAD_PLAYER) &&
+	    (((map_flags & (uint32_t)PROTO_MAP_PAUSE_ANY) != 0) ||
+	     (gm && (map_flags & (uint32_t)PROTO_MAP_PAUSE_GM) != 0))) {
+		mark_target(&one);
+		push_row(out, paused ? (uint16_t)PROTO_ACTION_UNPAUSE : (uint16_t)PROTO_ACTION_PAUSE,
+			 &one, 1);
+	}
+}
+
+static int send_actions(struct bytebuf *out, const struct proto_map_chunk *image,
+			uint64_t observer, const struct stitch_offers *offers);
+
+/* One actor. Targets are already window coordinates. An empty
+ * offer list is the 8-byte header and no actors.
+ */
+static int send_affords(struct bytebuf *out, uint64_t observer, const struct stitch_offers *offers)
+{
+	struct proto_view_affords hdr;
+	struct proto_view_afford_actor actor;
+	uint16_t i;
+
 	memset(&hdr, 0, sizeof hdr);
-	hdr.account_id = cargo_id;
-	hdr.cap = PROTO_MAP6_CARGO_CAP;
-	if (pack != NULL) {
-		hdr.count = pack->count;
-		hdr.cap = pack->cap;
-	}
+	if (offers == NULL || offers->count == 0)
+		return buf_add(out, &hdr, sizeof hdr);
+	hdr.actor_count = 1;
 	if (buf_add(out, &hdr, sizeof hdr) != 0)
 		return -1;
-	if (pack == NULL)
-		return 0;
+	memset(&actor, 0, sizeof actor);
+	actor.actor_id = observer;
+	actor.action_count = offers->count;
+	if (buf_add(out, &actor, sizeof actor) != 0)
+		return -1;
+	for (i = 0; i < offers->count; i++) {
+		struct proto_view_afford_action ahdr;
+		const struct stitch_row *row = &offers->rows[i];
+
+		memset(&ahdr, 0, sizeof ahdr);
+		ahdr.action_id = row->action_id;
+		ahdr.target_count = row->target_count;
+		if (buf_add(out, &ahdr, sizeof ahdr) != 0)
+			return -1;
+		if (row->target_count != 0 &&
+		    buf_add(out, row->targets,
+			    (size_t)row->target_count * sizeof row->targets[0]) != 0)
+			return -1;
+	}
+	return 0;
+}
+
+static int write_pack_items(struct bytebuf *out, const struct proto_map6_cargo_pack *pack)
+{
+	uint32_t i;
+
 	for (i = 0; i < pack->count; i++) {
 		const struct proto_map6_cargo_item *src = &pack->items[i];
 		struct proto_view_cargo_item item;
@@ -2988,6 +3244,8 @@ static int send_cargo(struct bytebuf *out, const unsigned char *image,
 		uint16_t len;
 		size_t pad_n;
 
+		if (src->name_len > PROTO_MAP6_NAME_MAX)
+			return -1;
 		memset(&item, 0, sizeof item);
 		memset(pad, 0, sizeof pad);
 		len = src->name_len;
@@ -3004,6 +3262,142 @@ static int send_cargo(struct bytebuf *out, const unsigned char *image,
 			return -1;
 	}
 	return 0;
+}
+
+static int write_view_cargo(struct bytebuf *out, uint64_t account,
+			    const struct proto_map6_cargo_pack *pack)
+{
+	struct proto_view_cargo hdr;
+
+	memset(&hdr, 0, sizeof hdr);
+	hdr.account_id = account;
+	hdr.cap = PROTO_MAP6_CARGO_CAP;
+	if (pack != NULL) {
+		hdr.count = pack->count;
+		if (pack->cap != 0)
+			hdr.cap = pack->cap;
+	}
+	if (buf_add(out, &hdr, sizeof hdr) != 0)
+		return -1;
+	if (pack == NULL || pack->count == 0)
+		return 0;
+	return write_pack_items(out, pack);
+}
+
+/* This observer's pack. Count 0 is the 16-byte header and no items.
+ * Another account's pack is not written.
+ */
+static int send_cargo(struct bytebuf *out, const unsigned char *image,
+		      const struct proto_map_chunk *chunk, uint64_t cargo_id)
+{
+	const struct proto_map6_tail *tail;
+	const struct proto_map6_pub *pubs;
+	const struct proto_map6_result *results;
+	const struct proto_map6_cargos *cargos;
+	const struct proto_map6_cargo_pack *pack = NULL;
+	uint32_t i;
+
+	if (chunk->magic != PROTO_MAP6_MAGIC)
+		return -1;
+	tail = image_tail(image, chunk);
+	if (tail->pub_count > PROTO_MAP6_OBJECT_CAP || tail->result_count > PROTO_MAP6_RESULT_CAP)
+		return -1;
+	pubs = (const struct proto_map6_pub *)(tail + 1);
+	results = (const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
+	cargos = (const struct proto_map6_cargos *)(results + PROTO_MAP6_RESULT_CAP);
+	if (cargos->pack_count > PROTO_MAP6_CARGO_PACKS)
+		return -1;
+	for (i = 0; i < cargos->pack_count; i++) {
+		const struct proto_map6_cargo_pack *one = &cargos->packs[i];
+
+		if (one->count > PROTO_MAP6_CARGO_CAP)
+			return -1;
+		if (pack == NULL && one->account_id == cargo_id)
+			pack = one;
+	}
+	return write_view_cargo(out, cargo_id, pack);
+}
+
+/* Halls and bags in the window whose pack was published. A missing
+ * pack is omitted. account_id is the plain object id. count 0 is
+ * the header and no packs.
+ */
+static int send_containers(struct bytebuf *out, const struct proto_map_object *shown,
+			   uint32_t nshown, const struct proto_map6_cargo_pack *const *packs,
+			   uint32_t npacks)
+{
+	struct proto_view_containers hdr;
+	uint32_t i;
+	uint32_t n = 0;
+
+	for (i = 0; i < nshown; i++) {
+		uint32_t kind = shown[i].designation_id;
+
+		if (kind != RULESET6_KIND_HALL && kind != RULESET6_KIND_BAG)
+			continue;
+		if (pack_by_key(packs, npacks, proto_cargo_container_key(shown[i].object_id)) != NULL)
+			n++;
+	}
+	memset(&hdr, 0, sizeof hdr);
+	hdr.count = n;
+	if (buf_add(out, &hdr, sizeof hdr) != 0)
+		return -1;
+	for (i = 0; i < nshown; i++) {
+		const struct proto_map6_cargo_pack *pack;
+		uint32_t kind = shown[i].designation_id;
+
+		if (kind != RULESET6_KIND_HALL && kind != RULESET6_KIND_BAG)
+			continue;
+		pack = pack_by_key(packs, npacks, proto_cargo_container_key(shown[i].object_id));
+		if (pack == NULL)
+			continue;
+		if (write_view_cargo(out, shown[i].object_id, pack) != 0)
+			return -1;
+	}
+	return 0;
+}
+
+static uint32_t fill_msg_packs(struct proto_msg_pack *out, uint32_t cap,
+			       const struct proto_map_object *shown, uint32_t nshown,
+			       const struct proto_map6_cargo_pack *const *packs, uint32_t npacks)
+{
+	uint32_t n = 0;
+	uint32_t i;
+
+	for (i = 0; i < nshown && n < cap; i++) {
+		const struct proto_map6_cargo_pack *pack;
+		uint32_t kind = shown[i].designation_id;
+		uint32_t k;
+		uint32_t count;
+
+		if (kind != RULESET6_KIND_HALL && kind != RULESET6_KIND_BAG)
+			continue;
+		pack = pack_by_key(packs, npacks, proto_cargo_container_key(shown[i].object_id));
+		if (pack == NULL)
+			continue;
+		memset(&out[n], 0, sizeof out[n]);
+		out[n].object_id = shown[i].object_id;
+		count = pack->count;
+		if (count > PROTO_MAP6_CARGO_CAP)
+			count = PROTO_MAP6_CARGO_CAP;
+		out[n].count = count;
+		out[n].cap = pack->cap == 0 ? (uint32_t)PROTO_MAP6_CARGO_CAP : pack->cap;
+		for (k = 0; k < count; k++) {
+			out[n].item_id[k] = pack->items[k].object_id;
+			out[n].item_kind[k] = pack->items[k].designation_id;
+			out[n].item_qty[k] = pack->items[k].quantity;
+		}
+		n++;
+	}
+	return n;
+}
+
+static int send_empty_containers(struct bytebuf *out)
+{
+	struct proto_view_containers hdr;
+
+	memset(&hdr, 0, sizeof hdr);
+	return buf_add(out, &hdr, sizeof hdr);
 }
 
 #define COMM_ENTRY_MAX 65536u
@@ -3061,7 +3455,7 @@ static int append_snapshot(struct bytebuf *out, const struct proto_view_snapshot
 		memset(&acts, 0, sizeof acts);
 		return buf_add(out, &acts, sizeof acts);
 	}
-	return send_actions(out, chunk, actor);
+	return send_actions(out, chunk, actor, NULL);
 }
 
 static int in_view9(int32_t x, int32_t y, int32_t ox, int32_t oy)
@@ -3295,6 +3689,235 @@ static int send_empty_actions(struct bytebuf *out)
 	return buf_add(out, &acts, sizeof acts);
 }
 
+static const struct proto_map6_cargos *held_cargos(const struct held_leaf *h)
+{
+	const struct proto_map6_chunk *m6;
+	const struct proto_map6_tail *tail;
+	const struct proto_map6_pub *pubs;
+	const struct proto_map6_result *results;
+
+	if (h == NULL || !h->full || h->image == NULL)
+		return NULL;
+	m6 = (const struct proto_map6_chunk *)h->image;
+	if (h->n < proto_map6_image_bytes(m6->cell_count))
+		return NULL;
+	tail = image_tail(h->image, (const struct proto_map_chunk *)m6);
+	if (tail->pub_count > PROTO_MAP6_OBJECT_CAP || tail->result_count > PROTO_MAP6_RESULT_CAP)
+		return NULL;
+	pubs = (const struct proto_map6_pub *)(tail + 1);
+	results = (const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
+	return (const struct proto_map6_cargos *)(results + PROTO_MAP6_RESULT_CAP);
+}
+
+#define STITCH_PACK_PTRS (4u * PROTO_MAP6_CARGO_PACKS)
+
+static uint32_t collect_packs(const struct held_leaf *held, uint32_t nheld,
+			      const struct proto_map6_cargo_pack **out, uint32_t cap)
+{
+	uint32_t n = 0;
+	uint32_t h;
+
+	for (h = 0; h < nheld && n < cap; h++) {
+		const struct proto_map6_cargos *cargos = held_cargos(&held[h]);
+		uint32_t i;
+		uint32_t count;
+
+		if (cargos == NULL)
+			continue;
+		count = cargos->pack_count;
+		if (count > PROTO_MAP6_CARGO_PACKS)
+			continue;
+		for (i = 0; i < count && n < cap; i++) {
+			if (cargos->packs[i].count > PROTO_MAP6_CARGO_CAP)
+				continue;
+			out[n++] = &cargos->packs[i];
+		}
+	}
+	return n;
+}
+
+static int gather_shown(const struct held_leaf *held, uint32_t nheld, int32_t ox, int32_t oy,
+			int32_t world, struct proto_map_object *shown, struct proto_map6_pub *pubs,
+			uint32_t *nshown)
+{
+	uint32_t h;
+
+	*nshown = 0;
+	for (h = 0; h < nheld && *nshown < PROTO_VIEW_MAX_OBJECTS; h++) {
+		const struct proto_map_object *objs;
+		uint32_t nobj;
+		uint32_t o;
+
+		if (held_objects(&held[h], &objs, &nobj) != 0)
+			return -1;
+		for (o = 0; o < nobj && *nshown < PROTO_VIEW_MAX_OBJECTS; o++) {
+			struct proto_map_object one = objs[o];
+			int32_t sx;
+			int32_t sy;
+
+			if (object_carried(&one))
+				continue;
+			one.x += held[h].ox;
+			one.y += held[h].oy;
+			sx = one.x;
+			sy = one.y;
+			if (!slot_in_view(one.x, one.y, ox, oy, world, &sx, &sy))
+				continue;
+			one.x = sx;
+			one.y = sy;
+			if (pub_for_object(&held[h], one.object_id, &pubs[*nshown]) != 0)
+				return -1;
+			pubs[*nshown].x = one.x;
+			pubs[*nshown].y = one.y;
+			shown[(*nshown)++] = one;
+		}
+	}
+	return 0;
+}
+
+static int32_t wrap_coord(int32_t v, int32_t world)
+{
+	if (world <= 0)
+		return v;
+	v %= world;
+	if (v < 0)
+		v += world;
+	return v;
+}
+
+static int self_in_held(const struct held_leaf *held, uint32_t nheld, uint64_t actor, int caste,
+			int32_t ox, int32_t oy, int32_t world, struct proto_map_object *out)
+{
+	uint32_t h;
+
+	for (h = 0; h < nheld; h++) {
+		const struct proto_map_object *objs;
+		uint32_t nobj;
+		uint32_t o;
+
+		if (held_objects(&held[h], &objs, &nobj) != 0)
+			continue;
+		for (o = 0; o < nobj; o++) {
+			struct proto_map_object one = objs[o];
+			int32_t sx;
+			int32_t sy;
+
+			if (!object_is_actor(&one, actor, caste))
+				continue;
+			one.x += held[h].ox;
+			one.y += held[h].oy;
+			sx = one.x;
+			sy = one.y;
+			if (!slot_in_view(one.x, one.y, ox, oy, world, &sx, &sy))
+				continue;
+			one.x = sx;
+			one.y = sy;
+			*out = one;
+			return 0;
+		}
+	}
+	return -1;
+}
+
+/* 0 filled offers from the leaves the actor's 9×9 touches.
+ * -1 the actor window could not be copied. The caller then keeps
+ * the leaf's own verb ids.
+ */
+static int offers_at(uint64_t actor, int caste, int32_t cx, int32_t cy, struct stitch_offers *out)
+{
+	struct held_leaf held[4];
+	uint32_t seen[4];
+	uint32_t nheld = 0;
+	uint32_t nseen = 0;
+	struct proto_view6_window win;
+	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
+	struct proto_map_object shown[PROTO_VIEW_MAX_OBJECTS];
+	struct proto_map6_pub pubs[PROTO_VIEW_MAX_OBJECTS];
+	const struct proto_map6_cargo_pack *pack_ptrs[STITCH_PACK_PTRS];
+	struct proto_map_object self_store;
+	const struct proto_map_object *self = NULL;
+	const struct proto_scaffold_mem_hdr *hdr = NULL;
+	const struct held_leaf *actor_leaf = NULL;
+	uint32_t nshown = 0;
+	uint32_t npacks;
+	int32_t world = 0;
+	int dy;
+	int dx;
+	uint32_t i;
+	int rc = -1;
+
+	memset(held, 0, sizeof held);
+	memset(out, 0, sizeof *out);
+	if (scaffold_base == NULL || scaffold_hdr(scaffold_base, scaffold_bytes, &hdr) != 0)
+		return -1;
+	world = (int32_t)hdr->side * (int32_t)hdr->leaves_wide;
+	if (scaffold_stitch(scaffold_base, scaffold_bytes, cx, cy, &win, cells) != 0)
+		return -1;
+	for (dy = -1; dy <= 1; dy++) {
+		for (dx = -1; dx <= 1; dx++) {
+			uint32_t index = 0;
+			uint32_t s;
+			int32_t x = wrap_coord(cx + dx, world);
+			int32_t y = wrap_coord(cy + dy, world);
+
+			if (scaffold_world_leaf(scaffold_base, scaffold_bytes, x, y, &index, NULL,
+						NULL) != 0)
+				continue;
+			for (s = 0; s < nseen; s++) {
+				if (seen[s] == index)
+					break;
+			}
+			if (s < nseen || nseen >= 4u)
+				continue;
+			seen[nseen++] = index;
+		}
+	}
+	for (i = 0; i < nseen && nheld < 4u; i++) {
+		unsigned char *image = NULL;
+		size_t n = 0;
+
+		if (scaffold_copy_leaf(scaffold_base, scaffold_bytes, seen[i], 1, &image, &n) != 0)
+			continue;
+		held[nheld].index = seen[i];
+		held[nheld].full = 1;
+		held[nheld].image = image;
+		held[nheld].n = n;
+		if (scaffold_leaf_origin(scaffold_base, scaffold_bytes, seen[i], &held[nheld].ox,
+					 &held[nheld].oy) != 0) {
+			free(image);
+			held[nheld].image = NULL;
+			continue;
+		}
+		nheld++;
+	}
+	if (gather_shown(held, nheld, win.origin_x, win.origin_y, world, shown, pubs, &nshown) != 0)
+		goto done;
+	for (i = 0; i < nshown; i++) {
+		if (object_is_actor(&shown[i], actor, caste)) {
+			self = &shown[i];
+			break;
+		}
+	}
+	if (self == NULL &&
+	    self_in_held(held, nheld, actor, caste, win.origin_x, win.origin_y, world,
+			 &self_store) == 0)
+		self = &self_store;
+	if (self == NULL)
+		goto done;
+	if (held_actor(held, nheld, actor, caste, NULL, NULL, &actor_leaf) != 0)
+		goto done;
+	npacks = collect_packs(held, nheld, pack_ptrs, STITCH_PACK_PTRS);
+	build_offers(self, cx, cy,
+		     actor_leaf->image == NULL
+			     ? 0
+			     : ((const struct proto_map6_chunk *)actor_leaf->image)->flags,
+		     cells, shown, pubs, nshown, pack_ptrs, npacks, out);
+	rc = 0;
+done:
+	held_free(held, nheld);
+	return rc;
+}
+
 static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_gen, int *have_base,
 			  struct belief_map *belief)
 {
@@ -3445,11 +4068,20 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 			const struct held_leaf *actor_leaf = NULL;
 			const struct proto_map6_chunk *m6 = NULL;
 			const struct proto_map6_tail *tail = NULL;
+			struct stitch_offers offers;
+			struct proto_map_object self_store;
+			const struct proto_map_object *self = NULL;
+			const struct proto_map6_cargo_pack *pack_ptrs[STITCH_PACK_PTRS];
+			struct proto_msg_pack msg_packs[32];
 			int32_t cx = 0;
 			int32_t cy = 0;
 			uint32_t nshown = 0;
-			uint32_t h;
+			uint32_t npack_ptrs = 0;
+			uint32_t nmsg = 0;
+			uint32_t s;
 			uint32_t start;
+			int have_offers = 0;
+			int pack_changed = 0;
 			uint64_t generation = 0;
 			uint64_t sim_tick = 0;
 			uint64_t world_version = 0;
@@ -3478,41 +4110,10 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 			if (belief != NULL)
 				belief_hold_terrain(belief, cells, PROTO_VIEW6_CELLS);
 			win.publisher = caste ? actors[i] : 0;
-			for (h = 0; h < nheld && nshown < PROTO_VIEW_MAX_OBJECTS; h++) {
-				const struct proto_map_object *objs;
-				uint32_t nobj;
-				uint32_t o;
-
-				if (held_objects(&held[h], &objs, &nobj) != 0) {
-					free(pack);
-					goto out;
-				}
-				for (o = 0; o < nobj && nshown < PROTO_VIEW_MAX_OBJECTS; o++) {
-					struct proto_map_object one = objs[o];
-
-					if (object_carried(&one))
-						continue;
-					one.x += held[h].ox;
-					one.y += held[h].oy;
-					{
-						int32_t sx = one.x;
-						int32_t sy = one.y;
-
-						if (!slot_in_view(one.x, one.y, win.origin_x, win.origin_y,
-								  world_side, &sx, &sy))
-							continue;
-						one.x = sx;
-						one.y = sy;
-					}
-					if (pub_for_object(&held[h], one.object_id,
-							   &shown_pubs[nshown]) != 0) {
-						free(pack);
-						goto out;
-					}
-					shown_pubs[nshown].x = one.x;
-					shown_pubs[nshown].y = one.y;
-					shown[nshown++] = one;
-				}
+			if (gather_shown(held, nheld, win.origin_x, win.origin_y, world_side, shown,
+					 shown_pubs, &nshown) != 0) {
+				free(pack);
+				goto out;
 			}
 			if (actor_leaf != NULL)
 				m6 = (const struct proto_map6_chunk *)actor_leaf->image;
@@ -3528,6 +4129,26 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 					world_version = tail->world_version;
 				}
 			}
+			if (afford) {
+				npack_ptrs = collect_packs(held, nheld, pack_ptrs, STITCH_PACK_PTRS);
+				for (s = 0; s < nshown; s++) {
+					if (object_is_actor(&shown[s], actors[i], caste)) {
+						self = &shown[s];
+						break;
+					}
+				}
+				if (self == NULL &&
+				    self_in_held(held, nheld, actors[i], caste, win.origin_x,
+						 win.origin_y, world_side, &self_store) == 0)
+					self = &self_store;
+				if (self != NULL) {
+					build_offers(self, cx, cy, map_flags, cells, shown, shown_pubs,
+						     nshown, pack_ptrs, npack_ptrs, &offers);
+					have_offers = 1;
+				}
+				nmsg = fill_msg_packs(msg_packs, 32, shown, nshown, pack_ptrs,
+						      npack_ptrs);
+			}
 			if (belief != NULL) {
 				int changed = belief_merge(belief, &win, cells, PROTO_VIEW6_CELLS,
 							   shown, nshown, shown_pubs, nshown,
@@ -3537,12 +4158,21 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 					free(pack);
 					goto out;
 				}
-				if (changed > 0) {
-					dirty = 1;
+				if (nmsg > 0) {
+					pack_changed = belief_remember_packs(belief, msg_packs, nmsg);
+					if (pack_changed < 0) {
+						free(pack);
+						goto out;
+					}
+				}
+				if (changed > 0 || pack_changed > 0) {
+					if (changed > 0)
+						dirty = 1;
 					if (slot >= 0)
 						(void)bus_publish((uint32_t)slot, &win, cells, shown,
 								  nshown, shown_pubs, nshown,
-								  generation, sim_tick);
+								  generation, sim_tick,
+								  nmsg != 0 ? msg_packs : NULL, nmsg);
 				}
 			}
 			memset(&snap, 0, sizeof snap);
@@ -3588,18 +4218,20 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 				goto out;
 			}
 			if (afford) {
-				if (send_affords(&buf, actor_leaf->image,
-						 (const struct proto_map_chunk *)m6, actors[i],
-						 actor_leaf->ox, actor_leaf->oy) != 0 ||
+				if ((have_offers ? send_affords(&buf, actors[i], &offers)
+						 : send_empty_affords(&buf)) != 0 ||
 				    send_cargo(&buf, actor_leaf->image,
 					       (const struct proto_map_chunk *)m6, actors[i]) != 0 ||
-				    send_actions(&buf, (const struct proto_map_chunk *)m6,
-						 actors[i]) != 0) {
+				    send_containers(&buf, shown, nshown, pack_ptrs, npack_ptrs) !=
+					    0 ||
+				    send_actions(&buf, (const struct proto_map_chunk *)m6, actors[i],
+						 have_offers ? &offers : NULL) != 0) {
 					free(pack);
 					goto out;
 				}
 			} else if (send_empty_affords(&buf) != 0 ||
 				   send_empty_cargo(&buf, actors[i]) != 0 ||
+				   send_empty_containers(&buf) != 0 ||
 				   send_empty_actions(&buf) != 0) {
 				free(pack);
 				goto out;
@@ -3700,7 +4332,7 @@ static int send_observation(int fd, int slot, uint64_t observer, uint64_t *sent_
  * then pad to 4 bytes. Two ids fill 4. Four ids fill 8.
  */
 static int send_actions(struct bytebuf *out, const struct proto_map_chunk *image,
-			uint64_t observer)
+			uint64_t observer, const struct stitch_offers *offers)
 {
 	struct proto_view_actions actions;
 	uint16_t ids[PROTO_VIEW_MAX_ACTIONS];
@@ -3712,6 +4344,7 @@ static int send_actions(struct bytebuf *out, const struct proto_map_chunk *image
 	    ruleset->legal_actions(image, observer, ids, &count) != 0 ||
 	    count > PROTO_VIEW_MAX_ACTIONS)
 		return -1;
+	count = replace_verbs(ids, count, offers);
 	memset(&actions, 0, sizeof actions);
 	actions.count = count;
 	if (buf_add(out, &actions, sizeof actions) != 0)
@@ -3733,7 +4366,8 @@ static int send_actions(struct bytebuf *out, const struct proto_map_chunk *image
 
 /* Legal ids come from the actor's leaf. An unknown actor uses the
  * first present leaf so a test ruleset still runs. ruleset6 is not
- * called on a short image: its affordance block is the trailer.
+ * called on a short image. Harvest, deposit, withdraw, and pickup
+ * are replaced from the stitched window when that copy succeeds.
  * A cardinal missing from that list is still legal when the step
  * leaves the actor's leaf and the destination cell can take a body.
  */
@@ -3779,12 +4413,14 @@ static int action_is_legal(uint64_t observer, uint16_t action_id)
 	int found = 0;
 	int have = 0;
 	int placed = 0;
+	int caste = 0;
 
 	if (scaffold_base == NULL || ruleset == NULL || ruleset->legal_actions == NULL)
 		return 0;
 	if (scaffold_find_actor(scaffold_base, scaffold_bytes, observer, 1, &leaf, &wx, &wy) == 0) {
 		have = 1;
 		placed = 1;
+		caste = 1;
 	} else if (scaffold_find_actor(scaffold_base, scaffold_bytes, observer, 0, &leaf, &wx,
 				       &wy) == 0) {
 		have = 1;
@@ -3818,6 +4454,12 @@ static int action_is_legal(uint64_t observer, uint16_t action_id)
 	    count > PROTO_VIEW_MAX_ACTIONS) {
 		free(image);
 		return 0;
+	}
+	if (placed) {
+		struct stitch_offers offers;
+
+		if (offers_at(observer, caste, wx, wy, &offers) == 0)
+			count = replace_verbs(ids, count, &offers);
 	}
 	for (i = 0; i < count; i++) {
 		if (ids[i] == action_id) {
@@ -7116,6 +7758,160 @@ static void roster_copy_cases(void)
 	memset(&conns[slot], 0, sizeof conns[slot]);
 }
 
+static int offer_row(const struct stitch_offers *offers, uint16_t id, uint64_t entity,
+		     int32_t x, int32_t y)
+{
+	uint16_t i;
+	uint16_t t;
+
+	for (i = 0; i < offers->count; i++) {
+		if (offers->rows[i].action_id != id)
+			continue;
+		for (t = 0; t < offers->rows[i].target_count; t++) {
+			const struct proto_afford_target *tg = &offers->rows[i].targets[t];
+
+			if (tg->entity_id == entity && tg->x == x && tg->y == y)
+				return 1;
+		}
+	}
+	return 0;
+}
+
+static int offer_id(const struct stitch_offers *offers, uint16_t id)
+{
+	uint16_t i;
+
+	for (i = 0; i < offers->count; i++) {
+		if (offers->rows[i].action_id == id)
+			return 1;
+	}
+	return 0;
+}
+
+/* A step and a later scan can share a seq when the scan was queued
+ * on another leaf. The scan is still delivered. The step is not sent
+ * a second time.
+ */
+static void test_reused_scan_seq(void)
+{
+	struct proto_map6_result step;
+	struct proto_map6_result scan;
+	static const char step_tok[] = "player:23";
+	static const char scan_tok[] = "player:62";
+
+	memset(&step, 0, sizeof step);
+	memset(&scan, 0, sizeof scan);
+	step.seq = 10;
+	step.actor_id = 2;
+	step.action_id = (uint16_t)PROTO_ACTION_A;
+	step.result_code = (uint16_t)PROTO_RESULT_OK;
+	step.token_len = (uint16_t)(sizeof step_tok - 1u);
+	memcpy(step.resume_token, step_tok, step.token_len);
+	scan = step;
+	scan.action_id = (uint16_t)PROTO_ACTION_SCAN;
+	scan.token_len = (uint16_t)(sizeof scan_tok - 1u);
+	memset(scan.resume_token, 0, sizeof scan.resume_token);
+	memcpy(scan.resume_token, scan_tok, scan.token_len);
+	result_ring_clear(0);
+	claim_expect(!result_was_sent(0, 12, &step), "a new step is delivered");
+	result_mark_sent(0, 12, &step);
+	claim_expect(result_was_sent(0, 12, &step), "that step is not sent again");
+	claim_expect(!result_was_sent(0, 12, &scan), "a scan reusing the seq is delivered");
+	result_mark_sent(0, 12, &scan);
+	claim_expect(result_was_sent(0, 12, &scan), "that scan is not sent again");
+	claim_expect(result_was_sent(0, 12, &step), "the earlier step stays remembered");
+}
+
+/* Actor at (10, 0), hall one cell south across the leaf edge. */
+static void test_stitch_offers(void)
+{
+	struct proto_map_object self;
+	struct proto_map_object shown[3];
+	struct proto_map6_pub pubs[3];
+	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
+	struct proto_map6_cargo_pack actor_pack;
+	struct proto_map6_cargo_pack hall_pack;
+	const struct proto_map6_cargo_pack *pp[2];
+	struct stitch_offers offers;
+	uint16_t ids[4];
+	uint32_t n;
+
+	memset(&self, 0, sizeof self);
+	memset(shown, 0, sizeof shown);
+	memset(pubs, 0, sizeof pubs);
+	memset(cells, 0, sizeof cells);
+	memset(&actor_pack, 0, sizeof actor_pack);
+	memset(&hall_pack, 0, sizeof hall_pack);
+	self.object_id = 1013;
+	self.actor_id = PROTO_UNIT_ACTOR_BASE + 1013ull;
+	self.x = 10;
+	self.y = 0;
+	self.designation_id = RULESET6_KIND_UNIT;
+	actor_pack.account_id = self.actor_id;
+	actor_pack.count = 1;
+	actor_pack.cap = PROTO_MAP6_CARGO_CAP;
+	actor_pack.items[0].object_id = 1052;
+	actor_pack.items[0].designation_id = RULESET6_KIND_MEAT;
+	actor_pack.items[0].quantity = 1;
+	hall_pack.account_id = proto_cargo_container_key(1049);
+	hall_pack.count = 0;
+	hall_pack.cap = PROTO_MAP6_CARGO_CAP;
+	shown[0].object_id = 1049;
+	shown[0].x = 9;
+	shown[0].y = -1;
+	shown[0].designation_id = RULESET6_KIND_HALL;
+	shown[1].object_id = 1100;
+	shown[1].x = 10;
+	shown[1].y = 1;
+	shown[1].designation_id = RULESET6_KIND_DEER;
+	pubs[1].quantity = 5;
+	pp[0] = &actor_pack;
+	pp[1] = &hall_pack;
+	build_offers(&self, 10, 0, 0, cells, shown, pubs, 2, pp, 2, &offers);
+	claim_expect(offer_row(&offers, (uint16_t)PROTO_ACTION_DEPOSIT, 1052, 9, -1),
+		     "deposit names the meat at the hall");
+	claim_expect(offer_row(&offers, (uint16_t)PROTO_ACTION_HARVEST, 1100, 10, 1),
+		     "deer with quantity is harvest");
+
+	build_offers(&self, 10, 0, 0, cells, shown, pubs, 2, pp, 1, &offers);
+	claim_expect(!offer_id(&offers, (uint16_t)PROTO_ACTION_DEPOSIT),
+		     "a hall with no pack is not a deposit");
+	claim_expect(offer_id(&offers, (uint16_t)PROTO_ACTION_HARVEST),
+		     "harvest does not need the hall pack");
+
+	shown[2].object_id = 1050;
+	shown[2].x = 11;
+	shown[2].y = 0;
+	shown[2].designation_id = RULESET6_KIND_HALL;
+	build_offers(&self, 10, 0, 0, cells, shown, pubs, 3, pp, 2, &offers);
+	claim_expect(!offer_id(&offers, (uint16_t)PROTO_ACTION_DEPOSIT),
+		     "a pack-less neighbor blocks deposit");
+
+	pubs[1].quantity = INT32_MIN;
+	build_offers(&self, 10, 0, 0, cells, shown, pubs, 2, pp, 2, &offers);
+	claim_expect(!offer_id(&offers, (uint16_t)PROTO_ACTION_HARVEST),
+		     "quantity absent is not harvest");
+	pubs[1].quantity = 5;
+	actor_pack.count = PROTO_MAP6_CARGO_CAP;
+	build_offers(&self, 10, 0, 0, cells, shown, pubs, 2, pp, 2, &offers);
+	claim_expect(!offer_id(&offers, (uint16_t)PROTO_ACTION_HARVEST),
+		     "a full pack is not harvest");
+
+	ids[0] = (uint16_t)PROTO_ACTION_W;
+	ids[1] = (uint16_t)PROTO_ACTION_HARVEST;
+	ids[2] = (uint16_t)PROTO_ACTION_DEPOSIT;
+	n = replace_verbs(ids, 3, NULL);
+	claim_expect(n == 3 && ids[2] == (uint16_t)PROTO_ACTION_DEPOSIT, "null offers keep the leaf");
+	memset(&offers, 0, sizeof offers);
+	offers.count = 1;
+	offers.rows[0].action_id = (uint16_t)PROTO_ACTION_HARVEST;
+	offers.rows[0].target_count = 1;
+	n = replace_verbs(ids, 3, &offers);
+	claim_expect(n == 2 && ids[0] == (uint16_t)PROTO_ACTION_W &&
+			     ids[1] == (uint16_t)PROTO_ACTION_HARVEST,
+		     "deposit is replaced by the window");
+}
+
 int main(void)
 {
 	struct proto_control_region *region;
@@ -7186,6 +7982,8 @@ int main(void)
 	close(sv[0]);
 	close(sv[1]);
 	roster_copy_cases();
+	test_reused_scan_seq();
+	test_stitch_offers();
 	free(region);
 	if (claim_fails != 0) {
 		fprintf(stderr, "%d failed\n", claim_fails);

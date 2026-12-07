@@ -5,6 +5,7 @@
 #ifndef COMMUNICATION_BELIEF_H
 #define COMMUNICATION_BELIEF_H
 
+#include "message/bus.h"
 #include "view/view.h"
 
 #include <stddef.h>
@@ -143,6 +144,14 @@ int belief_leaf_object(const struct belief_map *map, uint32_t index, uint64_t ob
 int belief_encode_window(const struct belief_map *map, const struct proto_view6_window *win,
 			 uint64_t generation, uint64_t sim_tick,
 			 struct belief_frame **out, uint32_t *count);
+
+/* Remember container packs in RAM. They are not written to the belief
+ * file. A pack already stored with the same items returns 0. A new
+ * or changed pack returns 1. An id of 0 is skipped. The table keeps
+ * 64 packs and drops the oldest when it is full.
+ */
+int belief_remember_packs(struct belief_map *map, const struct proto_msg_pack *packs,
+			  uint32_t n);
 void belief_frames_free(struct belief_frame *frames, uint32_t count);
 
 #endif

@@ -21,6 +21,17 @@ struct belief_leaf {
 	uint32_t object_count;
 };
 
+#define BELIEF_PACK_KEEP 64u
+
+struct belief_pack {
+	uint64_t object_id;
+	uint32_t count;
+	uint32_t cap;
+	uint64_t item_id[PROTO_MAP6_CARGO_CAP];
+	uint32_t item_kind[PROTO_MAP6_CARGO_CAP];
+	int32_t item_qty[PROTO_MAP6_CARGO_CAP];
+};
+
 struct belief_map {
 	uint32_t width;
 	uint32_t height;
@@ -39,6 +50,8 @@ struct belief_map {
 	uint16_t leaves_wide;
 	uint32_t leaf_count;
 	struct belief_leaf *leaves;
+	struct belief_pack packs[BELIEF_PACK_KEEP];
+	uint32_t pack_n;
 };
 
 static void (*belief_note)(const char *line);
@@ -1833,17 +1846,237 @@ static int encode_leaves(const struct belief_map *map, const struct proto_view_m
 	return encode_leaves_full(map, leaf_sel, out, count);
 }
 
+static const struct belief_pack *belief_pack_of(const struct belief_map *map, uint64_t id)
+{
+	uint32_t i;
+
+	for (i = 0; i < map->pack_n; i++) {
+		if (map->packs[i].object_id == id)
+			return &map->packs[i];
+	}
+	return NULL;
+}
+
+static int pack_equal(const struct belief_pack *a, const struct proto_msg_pack *b)
+{
+	uint32_t n;
+	uint32_t i;
+
+	if (a->count != b->count || a->cap != b->cap)
+		return 0;
+	n = a->count;
+	if (n > PROTO_MAP6_CARGO_CAP)
+		return 0;
+	for (i = 0; i < n; i++) {
+		if (a->item_id[i] != b->item_id[i] || a->item_kind[i] != b->item_kind[i] ||
+		    a->item_qty[i] != b->item_qty[i])
+			return 0;
+	}
+	return 1;
+}
+
+static void pack_copy(struct belief_pack *a, const struct proto_msg_pack *b)
+{
+	uint32_t n = b->count;
+	uint32_t i;
+
+	if (n > PROTO_MAP6_CARGO_CAP)
+		n = PROTO_MAP6_CARGO_CAP;
+	memset(a, 0, sizeof *a);
+	a->object_id = b->object_id;
+	a->count = n;
+	a->cap = b->cap == 0 ? (uint32_t)PROTO_MAP6_CARGO_CAP : b->cap;
+	for (i = 0; i < n; i++) {
+		a->item_id[i] = b->item_id[i];
+		a->item_kind[i] = b->item_kind[i];
+		a->item_qty[i] = b->item_qty[i];
+	}
+}
+
+int belief_remember_packs(struct belief_map *map, const struct proto_msg_pack *packs, uint32_t n)
+{
+	uint32_t i;
+	int changed = 0;
+
+	if (map == NULL || (packs == NULL && n != 0))
+		return -1;
+	for (i = 0; i < n; i++) {
+		struct belief_pack *slot = NULL;
+		uint32_t k;
+
+		if (packs[i].object_id == 0 || packs[i].count > PROTO_MAP6_CARGO_CAP)
+			continue;
+		for (k = 0; k < map->pack_n; k++) {
+			if (map->packs[k].object_id == packs[i].object_id) {
+				slot = &map->packs[k];
+				break;
+			}
+		}
+		if (slot != NULL) {
+			if (pack_equal(slot, &packs[i]))
+				continue;
+			pack_copy(slot, &packs[i]);
+			changed = 1;
+			continue;
+		}
+		if (map->pack_n >= BELIEF_PACK_KEEP) {
+			memmove(&map->packs[0], &map->packs[1],
+				(BELIEF_PACK_KEEP - 1u) * sizeof map->packs[0]);
+			map->pack_n = BELIEF_PACK_KEEP - 1u;
+		}
+		pack_copy(&map->packs[map->pack_n], &packs[i]);
+		map->pack_n++;
+		changed = 1;
+	}
+	return changed;
+}
+
+/* Wire body is 28 bytes: two ids, kind, quantity, name_len 0, reserved 0.
+ * A struct of those fields is padded to 32, and the agent rejects any
+ * other length when name_len is 0.
+ */
+static int append_cargo_op(uint8_t *ops, uint32_t *at, uint32_t *op_count, uint64_t account,
+			   uint64_t object, uint32_t kind, int32_t qty)
+{
+	struct proto_delta_op op;
+	unsigned char raw[28];
+
+	if (*at > PROTO_DELTA_MAX - (uint32_t)sizeof op - 28u)
+		return -1;
+	memset(&op, 0, sizeof op);
+	memset(raw, 0, sizeof raw);
+	op.code = (uint16_t)PROTO_DELTA_CARGO_REPLACE;
+	op.nbytes = 28u;
+	memcpy(raw + 0, &account, sizeof account);
+	memcpy(raw + 8, &object, sizeof object);
+	memcpy(raw + 16, &kind, sizeof kind);
+	memcpy(raw + 20, &qty, sizeof qty);
+	memcpy(ops + *at, &op, sizeof op);
+	*at += (uint32_t)sizeof op;
+	memcpy(ops + *at, raw, sizeof raw);
+	*at += 28u;
+	(*op_count)++;
+	return 0;
+}
+
+static int append_one_pack(uint8_t *ops, uint32_t *at, uint32_t *op_count,
+			   const struct belief_pack *pack)
+{
+	uint32_t i;
+
+	if (pack->count == 0)
+		return append_cargo_op(ops, at, op_count, pack->object_id, 0, 0, 0);
+	for (i = 0; i < pack->count && i < PROTO_MAP6_CARGO_CAP; i++) {
+		if (append_cargo_op(ops, at, op_count, pack->object_id, pack->item_id[i],
+				    pack->item_kind[i], pack->item_qty[i]) != 0)
+			return -1;
+	}
+	return 0;
+}
+
+static void fill_cargo_ops(const struct belief_map *map, const uint64_t *ids, uint32_t n,
+			   uint8_t *ops, uint32_t *at, uint32_t *op_count)
+{
+	uint32_t i;
+
+	*at = 0;
+	*op_count = 0;
+	if (ids == NULL)
+		return;
+	for (i = 0; i < n; i++) {
+		const struct belief_pack *pack = belief_pack_of(map, ids[i]);
+		uint8_t one[512];
+		uint32_t one_at = 0;
+		uint32_t one_ops = 0;
+
+		if (pack == NULL)
+			continue;
+		if (append_one_pack(one, &one_at, &one_ops, pack) != 0)
+			continue;
+		if (*at + one_at > PROTO_DELTA_MAX)
+			break;
+		memcpy(ops + *at, one, one_at);
+		*at += one_at;
+		*op_count += one_ops;
+	}
+}
+
+static int emit_window_frames(const struct belief_map *map, const struct proto_view6_window *win,
+			      uint64_t generation, uint64_t sim_tick, const uint8_t *cells,
+			      uint32_t cell_at, uint32_t cell_ops, const uint8_t *objs,
+			      uint32_t obj_at, uint32_t obj_ops, const uint64_t *boxes,
+			      uint32_t nboxes, struct belief_frame **frames, uint32_t *count)
+{
+	uint8_t cargo[PROTO_DELTA_MAX];
+	uint32_t cargo_at = 0;
+	uint32_t cargo_ops = 0;
+	uint32_t cap = 0;
+
+	*frames = NULL;
+	*count = 0;
+	fill_cargo_ops(map, boxes, nboxes, cargo, &cargo_at, &cargo_ops);
+	if (cell_ops == 0 && obj_ops == 0 && cargo_ops == 0)
+		return 0;
+	if (cell_ops > 0 && obj_ops > 0 &&
+	    (size_t)cell_at + (size_t)obj_at + (size_t)cargo_at <= PROTO_DELTA_MAX) {
+		uint8_t both[PROTO_DELTA_MAX];
+
+		memcpy(both, cells, cell_at);
+		memcpy(both + cell_at, objs, obj_at);
+		if (cargo_at != 0)
+			memcpy(both + cell_at + obj_at, cargo, cargo_at);
+		if (pack_delta(map, win, generation, sim_tick, both,
+			       cell_at + obj_at + cargo_at, cell_ops + obj_ops + cargo_ops, frames,
+			       count, &cap) != 0)
+			goto fail;
+		return 0;
+	}
+	if (cell_ops > 0 && obj_ops > 0 && (size_t)cell_at + (size_t)obj_at <= PROTO_DELTA_MAX) {
+		uint8_t both[PROTO_DELTA_MAX];
+
+		memcpy(both, cells, cell_at);
+		memcpy(both + cell_at, objs, obj_at);
+		if (pack_delta(map, win, generation, sim_tick, both, cell_at + obj_at,
+			       cell_ops + obj_ops, frames, count, &cap) != 0)
+			goto fail;
+		if (cargo_ops > 0 &&
+		    pack_delta(map, win, generation, sim_tick, cargo, cargo_at, cargo_ops, frames,
+			       count, &cap) != 0)
+			goto fail;
+		return 0;
+	}
+	if (cell_ops > 0 &&
+	    pack_delta(map, win, generation, sim_tick, cells, cell_at, cell_ops, frames, count,
+		       &cap) != 0)
+		goto fail;
+	if (obj_ops > 0 &&
+	    pack_delta(map, win, generation, sim_tick, objs, obj_at, obj_ops, frames, count,
+		       &cap) != 0)
+		goto fail;
+	if (cargo_ops > 0 &&
+	    pack_delta(map, win, generation, sim_tick, cargo, cargo_at, cargo_ops, frames, count,
+		       &cap) != 0)
+		goto fail;
+	return 0;
+fail:
+	belief_frames_free(*frames, *count);
+	*frames = NULL;
+	*count = 0;
+	return -1;
+}
+
 static int encode_leaves_window(const struct belief_map *map, const struct proto_view6_window *win,
 				uint64_t generation, uint64_t sim_tick,
 				struct belief_frame **frames, uint32_t *count)
 {
 	uint8_t cells[PROTO_DELTA_MAX];
 	uint8_t objs[PROTO_DELTA_MAX];
+	uint64_t boxes[PROTO_VIEW_MAX_OBJECTS];
 	uint32_t cell_at = 0;
 	uint32_t cell_ops = 0;
 	uint32_t obj_at = 0;
 	uint32_t obj_ops = 0;
-	uint32_t cap = 0;
+	uint32_t nboxes = 0;
 	uint32_t i;
 	int32_t y;
 	int32_t x;
@@ -1904,41 +2137,13 @@ static int encode_leaves_window(const struct belief_map *map, const struct proto
 				*count = 0;
 				return -1;
 			}
+			if (nboxes < PROTO_VIEW_MAX_OBJECTS &&
+			    belief_pack_of(map, leaf->objects[o].object_id) != NULL)
+				boxes[nboxes++] = leaf->objects[o].object_id;
 		}
 	}
-	if (cell_ops == 0 && obj_ops == 0)
-		return 0;
-	if (cell_ops > 0 && obj_ops > 0 && (size_t)cell_at + obj_at <= PROTO_DELTA_MAX) {
-		uint8_t both[PROTO_DELTA_MAX];
-
-		memcpy(both, cells, cell_at);
-		memcpy(both + cell_at, objs, obj_at);
-		if (pack_delta(map, win, generation, sim_tick, both, cell_at + obj_at,
-			       cell_ops + obj_ops, frames, count, &cap) != 0) {
-			belief_frames_free(*frames, *count);
-			*frames = NULL;
-			*count = 0;
-			return -1;
-		}
-		return 0;
-	}
-	if (cell_ops > 0 &&
-	    pack_delta(map, win, generation, sim_tick, cells, cell_at, cell_ops, frames, count,
-		       &cap) != 0) {
-		belief_frames_free(*frames, *count);
-		*frames = NULL;
-		*count = 0;
-		return -1;
-	}
-	if (obj_ops > 0 &&
-	    pack_delta(map, win, generation, sim_tick, objs, obj_at, obj_ops, frames, count,
-		       &cap) != 0) {
-		belief_frames_free(*frames, *count);
-		*frames = NULL;
-		*count = 0;
-		return -1;
-	}
-	return 0;
+	return emit_window_frames(map, win, generation, sim_tick, cells, cell_at, cell_ops, objs,
+				  obj_at, obj_ops, boxes, nboxes, frames, count);
 }
 
 int belief_flush(struct belief_map *map)
@@ -2582,11 +2787,12 @@ int belief_encode_window(const struct belief_map *map, const struct proto_view6_
 {
 	uint8_t cells[PROTO_DELTA_MAX];
 	uint8_t objs[PROTO_DELTA_MAX];
+	uint64_t boxes[PROTO_VIEW_MAX_OBJECTS];
 	uint32_t cell_at = 0;
 	uint32_t cell_ops = 0;
 	uint32_t obj_at = 0;
 	uint32_t obj_ops = 0;
-	uint32_t cap = 0;
+	uint32_t nboxes = 0;
 	uint32_t i;
 	int32_t y;
 	int32_t x;
@@ -2618,41 +2824,12 @@ int belief_encode_window(const struct belief_map *map, const struct proto_view6_
 			*count = 0;
 			return -1;
 		}
+		if (nboxes < PROTO_VIEW_MAX_OBJECTS &&
+		    belief_pack_of(map, map->objects[i].object_id) != NULL)
+			boxes[nboxes++] = map->objects[i].object_id;
 	}
-	if (cell_ops == 0 && obj_ops == 0)
-		return 0;
-	if (cell_ops > 0 && obj_ops > 0 &&
-	    (size_t)cell_at + obj_at <= PROTO_DELTA_MAX) {
-		uint8_t both[PROTO_DELTA_MAX];
-
-		memcpy(both, cells, cell_at);
-		memcpy(both + cell_at, objs, obj_at);
-		if (pack_delta(map, win, generation, sim_tick, both, cell_at + obj_at,
-			       cell_ops + obj_ops, out, count, &cap) != 0) {
-			belief_frames_free(*out, *count);
-			*out = NULL;
-			*count = 0;
-			return -1;
-		}
-		return 0;
-	}
-	if (cell_ops > 0 &&
-	    pack_delta(map, win, generation, sim_tick, cells, cell_at, cell_ops, out, count,
-		       &cap) != 0) {
-		belief_frames_free(*out, *count);
-		*out = NULL;
-		*count = 0;
-		return -1;
-	}
-	if (obj_ops > 0 &&
-	    pack_delta(map, win, generation, sim_tick, objs, obj_at, obj_ops, out, count,
-		       &cap) != 0) {
-		belief_frames_free(*out, *count);
-		*out = NULL;
-		*count = 0;
-		return -1;
-	}
-	return 0;
+	return emit_window_frames(map, win, generation, sim_tick, cells, cell_at, cell_ops, objs,
+				  obj_at, obj_ops, boxes, nboxes, out, count);
 }
 
 int belief_select_leaf(const struct belief_map *map, uint32_t reserved, int body_leaf,
