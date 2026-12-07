@@ -77,6 +77,14 @@ static void test_merge_and_file(void)
 	expect(belief_merge(map, &win, cells, PROTO_VIEW6_CELLS, &obj, 1, NULL, 0, 3, 2) == 1,
 	       "merge changes");
 	expect(at(map, 1, 1)->terrain_id == 4 && at(map, 1, 1)->watermark == 2, "seen cell");
+	fill_window(&win, cells, 1, 1, 20, 20, 0, 0, 0);
+	expect(belief_merge(map, &win, cells, PROTO_VIEW6_CELLS, &obj, 1, NULL, 0, 3, 2) == 0,
+	       "missed generation stays quiet");
+	expect(belief_world_gen(map) == 7 && at(map, 1, 1)->terrain_id == 4, "kept the cell");
+	fill_window(&win, cells, 1, 1, 20, 20, 7, 0, 0);
+	belief_hold_terrain(map, cells, PROTO_VIEW6_CELLS);
+	expect(cells[PROTO_VIEW6_CENTER * PROTO_VIEW6_SIDE + PROTO_VIEW6_CENTER].terrain_id == 4,
+	       "blank window keeps stored terrain");
 	expect(at(map, 10, 10)->terrain_id == 0, "unseen stays 0");
 	expect(belief_object_count(map) == 1, "object stored");
 	memset(&far_obj, 0, sizeof far_obj);
@@ -332,6 +340,17 @@ static void test_leaves(void)
 	paint_window(&win, cells, 500, 300, 42, PROTO_TERRAIN_PLAINS);
 	expect(belief_merge(map, &win, cells, PROTO_VIEW6_CELLS, NULL, 0, NULL, 0, 1, 1) == 1,
 	       "interior merge");
+	paint_window(&win, cells, 500, 300, 0, 0);
+	expect(belief_merge(map, &win, cells, PROTO_VIEW6_CELLS, NULL, 0, NULL, 0, 1, 1) == 0,
+	       "missed leaf generation stays quiet");
+	expect(belief_world_gen(map) == 42, "leaf generation held");
+	paint_window(&win, cells, 500, 300, 42, 0);
+	expect(belief_merge(map, &win, cells, PROTO_VIEW6_CELLS, NULL, 0, NULL, 0, 1, 1) == 0,
+	       "blank copy keeps plains");
+	expect(belief_leaf_cell(map, 6, 100, 100, &got) == 0 &&
+		       got.terrain_id == PROTO_TERRAIN_PLAINS,
+	       "plains remain");
+	paint_window(&win, cells, 500, 300, 42, PROTO_TERRAIN_PLAINS);
 	expect(belief_fill_grid(map, &grid) == 0, "grid");
 	expect(grid.leaves_wide == 4 && grid.side == 200 && grid.leaf_count == 16, "grid shape");
 	expect(grid.world_gen == 42 && grid.reserved == 0, "grid world");

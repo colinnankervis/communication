@@ -37,6 +37,7 @@ const struct proto_map6_cell *belief_cells(const struct belief_map *map);
 uint32_t belief_object_count(const struct belief_map *map);
 const struct proto_map_object *belief_objects(const struct belief_map *map);
 uint64_t belief_generation(const struct belief_map *map);
+uint64_t belief_world_gen(const struct belief_map *map);
 uint64_t belief_sim_tick(const struct belief_map *map);
 /* Name bytes for that object. Not a C string. *len is 0 when absent. */
 const uint8_t *belief_object_name(const struct belief_map *map, uint32_t index, uint16_t *len);
@@ -83,7 +84,14 @@ int belief_flush(struct belief_map *map);
  * objs is dropped. generation and sim_tick are stored and do not by
  * themselves return 1. A name change returns 1. Returns 1 when the
  * image changed, 0 when it did not, -1 when the arguments are unusable.
+ * world_gen 0 against a map that already has a generation is a missed
+ * leaf copy and is not merged. terrain_id 0 does not replace a terrain
+ * this map has already stored.
  */
+/* A missed copy leaves terrain_id 0 in the window. Copy the stored
+ * terrain back into those cells. The published coordinates stay.
+ */
+void belief_hold_terrain(struct belief_map *map, struct proto_map6_cell *cells, uint32_t ncells);
 int belief_merge(struct belief_map *map, const struct proto_view6_window *win,
 		 const struct proto_map6_cell *cells, uint32_t ncells,
 		 const struct proto_map_object *objs, uint32_t nobjs,
