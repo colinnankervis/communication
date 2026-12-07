@@ -3159,6 +3159,7 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 		uint8_t *pack;
 		uint32_t pack_n;
 		uint32_t pack_cap;
+		uint32_t emitted = 0;
 		struct proto_view_bundle bundle;
 		struct proto_frame frame;
 		uint64_t leaf_max = 0;
@@ -3191,7 +3192,7 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 		if (pack == NULL)
 			goto out;
 		memset(&bundle, 0, sizeof bundle);
-		bundle.count = nactors;
+		bundle.count = 0;
 		pack_n = (uint32_t)sizeof bundle;
 		for (i = 0; i < nactors; i++) {
 			struct proto_view_bundle_entry ent;
@@ -3215,11 +3216,14 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 			uint32_t map_flags = 0;
 			int afford = 0;
 
-			if (held_actor(held, nheld, actors[i], caste, &cx, &cy, &actor_leaf) != 0) {
-				cx = 0;
-				cy = 0;
-				actor_leaf = NULL;
-			}
+			/* Not in a published leaf yet. wait_applied returns
+			 * when the command leaves the queue, before that
+			 * publish. Do not invent world (0, 0): that center
+			 * was the old spawn, and merging it writes blank
+			 * corner leaves the simulation never generates.
+			 */
+			if (held_actor(held, nheld, actors[i], caste, &cx, &cy, &actor_leaf) != 0)
+				continue;
 			if (scaffold_stitch(scaffold_base, scaffold_bytes, cx, cy, &win, cells) !=
 			    0) {
 				free(pack);
@@ -3357,20 +3361,31 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 			pack_n = start + buf.n;
 			origin_save(slot, caste, actors[i], win.origin_x, win.origin_y,
 				    win.world_gen);
+			emitted++;
 		}
-		bundle.generation = wire_gen;
-		memcpy(pack, &bundle, sizeof bundle);
-		memset(&frame, 0, sizeof frame);
-		frame.magic = PROTO_VIEW_MAGIC;
-		frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
-		frame.type = (uint16_t)PROTO_VIEW_BUNDLE;
-		frame.nbytes = pack_n;
-		if (write_full(fd, &frame, sizeof frame) != 0 ||
-		    (pack_n != 0 && write_full(fd, pack, pack_n) != 0)) {
+		/* A player bundle has to name one actor, so a missing
+		 * body sends nothing. The next fingerprint change sends
+		 * the real window. A caste with no located actor still
+		 * gets the empty bundle.
+		 */
+		if (emitted == 0 && !caste) {
 			free(pack);
-			goto out;
+		} else {
+			bundle.count = emitted;
+			bundle.generation = wire_gen;
+			memcpy(pack, &bundle, sizeof bundle);
+			memset(&frame, 0, sizeof frame);
+			frame.magic = PROTO_VIEW_MAGIC;
+			frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+			frame.type = (uint16_t)PROTO_VIEW_BUNDLE;
+			frame.nbytes = pack_n;
+			if (write_full(fd, &frame, sizeof frame) != 0 ||
+			    (pack_n != 0 && write_full(fd, pack, pack_n) != 0)) {
+				free(pack);
+				goto out;
+			}
+			free(pack);
 		}
-		free(pack);
 		if (belief != NULL) {
 			uint8_t live_after[PROTO_SCAFFOLD_LEAVES];
 
@@ -3832,13 +3847,13 @@ static int enqueue_locked(struct proto_control_session *session, uint32_t sessio
 		slot.reserved1 = (uint32_t)annex;
 	}
 	leaf = actor_leaf(actor_id, caste);
-	/* An empty ENTER is admitted on leaf 6, the middle of the nine
-	 * baked leaves. Coordinates, when the spawn string carries them,
-	 * stay with the actor's published leaf.
+	/* An empty ENTER is admitted on leaf 0. Simulation redirects
+	 * the same command onto SIM_SPAWN_LEAF, which is also 0.
+	 * Coordinates in the spawn string stay on the published leaf.
 	 */
 	if (slot.action_id == (uint16_t)PROTO_ACTION_ENTER &&
 	    (enter == NULL || enter->spawn_len == 0))
-		leaf = 6;
+		leaf = 0;
 	if (leaf >= queue_slab->leaf_count || leaf >= PROTO_SCAFFOLD_LEAVES)
 		return -1;
 	if (flight_checked(slot.action_id) && actor_id != 0 && actor_queued(actor_id))

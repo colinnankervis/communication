@@ -750,6 +750,11 @@ int belief_set_leaves(struct belief_map *map, int agent, const char *name,
 	}
 	if (mkdir(map->path, 0755) != 0 && errno != EEXIST)
 		goto fail;
+	n = snprintf(dir, sizeof dir, "%s/leaf", map->path);
+	if (n < 0 || (size_t)n >= sizeof dir)
+		goto fail;
+	if (mkdir(dir, 0755) != 0 && errno != EEXIST)
+		goto fail;
 	map->flush = 1;
 	return 0;
 fail:
@@ -763,7 +768,7 @@ static int leaf_file(const struct belief_map *map, uint32_t index, char *out, si
 
 	if (map->path[0] == '\0')
 		return -1;
-	n = snprintf(out, cap, "%s/%u.str", map->path, index);
+	n = snprintf(out, cap, "%s/leaf/%u.str", map->path, index);
 	if (n < 0 || (size_t)n >= cap)
 		return -1;
 	return 0;

@@ -68,9 +68,12 @@ origin and 81 cells. Preview bytes are not sent and are not stored
 in belief. It receives actions and queues them on the leaf that
 publishes the actor, under that leaf's mutex, then wakes the worker
 named by the leaf's owner. An ENTER with no coordinates
-(`spawn_len` 0, or no annex) is posted on leaf 6. CLAIM and LEAVE
+(`spawn_len` 0, or no annex) is posted on leaf 0. CLAIM and LEAVE
 with no published cell use leaf 0. An ENTER that carries coordinates
-uses the actor's published leaf. The ENTER annex, the capability annex, and the scan
+uses the actor's published leaf. An observation that cannot find
+the actor in a published leaf does not stitch or merge a window.
+A player sends no bundle until that leaf publishes. A caste with
+no located actor still sends an empty bundle. The ENTER annex, the capability annex, and the scan
 text stay on the session. The leaf queue's `session_id` is the
 control-region session index. `actor_id` stays on the slot.
 `reserved1` stays the annex index, or the owner account for

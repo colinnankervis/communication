@@ -56,8 +56,8 @@ int belief_set_file(struct belief_map *map, int agent, const char *name,
 /* Seen leaves only. Each leaf is one side×side image. A leaf that
  * has not been merged has no RAM image and no file. store_name is
  * the basename of root_store_location; a trailing .str is removed.
- * Player: cwd/players/<username>/<name>/<leaf>.str
- * Agent:  cwd/agents/<agent>/<caste>/<name>/<leaf>.str
+ * Player: cwd/players/<username>/<name>/leaf/<leaf>.str
+ * Agent:  cwd/agents/<agent>/<caste>/<name>/leaf/<leaf>.str
  * flush 0 creates nothing. flush 1 creates those directories.
  * 0 stored the directory. -1 the arguments are unusable.
  */
