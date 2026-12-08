@@ -1,9 +1,8 @@
-/* In-process ring. No database. A sibling session is merged here.
- * Another login is merged only after the slot is copied onto the
- * return ring, which is what the message process does.
+/* In-process ring. No database. A sibling session receives the
+ * viewport here. Another login receives it only after the slot is
+ * copied onto the return ring, which is what the message process does.
  */
 
-#include "belief.h"
 #include "bus.h"
 #include "message/bus.h"
 
@@ -138,16 +137,63 @@ static void drain_out(void *ring)
 	}
 }
 
-static int wait_apply(uint32_t slot, struct belief_map *map)
+struct seen {
+	int calls;
+	uint32_t nobj;
+	uint16_t terrain0;
+	uint16_t terrain40;
+	uint64_t object_id;
+	uint32_t npack;
+	uint64_t pack_id;
+	uint32_t pack_count;
+};
+
+static int take_view(void *ctx, const unsigned char *payload, uint32_t length)
 {
+	struct seen *seen = ctx;
+	struct proto_msg_route route;
+	const struct proto_map_object *objs;
+	const struct proto_msg_pack *packs = NULL;
+	uint32_t npack = 0;
+
+	if (seen == NULL || payload == NULL || length < sizeof route)
+		return 0;
+	memcpy(&route, payload, sizeof route);
+	if (proto_msg_viewport_ok(payload, length, route.nobj, &npack, &packs) != 0)
+		return 0;
+	seen->calls++;
+	seen->nobj = route.nobj;
+	seen->terrain0 = route.cells[0].terrain_id;
+	seen->terrain40 = route.cells[40].terrain_id;
+	seen->npack = npack;
+	if (route.nobj > 0) {
+		objs = (const struct proto_map_object *)(payload + sizeof route);
+		seen->object_id = objs[0].object_id;
+	}
+	if (npack > 0 && packs != NULL) {
+		seen->pack_id = packs[0].object_id;
+		seen->pack_count = packs[0].count;
+	}
+	return 0;
+}
+
+/* 1 a viewport arrived. 0 the inbox stayed empty. -1 the callback failed. */
+static int wait_apply(uint32_t slot, struct seen *seen)
+{
+	int before;
 	int i;
 
+	if (seen == NULL)
+		return -1;
+	before = seen->calls;
 	for (i = 0; i < 1000; i++) {
 		struct timespec pause;
-		int rc = bus_apply(slot, map, NULL, NULL);
+		int rc = bus_apply(slot, take_view, seen);
 
 		if (rc != 0)
 			return rc;
+		if (seen->calls != before)
+			return 1;
 		pause.tv_sec = 0;
 		pause.tv_nsec = 1000000L;
 		nanosleep(&pause, NULL);
@@ -163,9 +209,9 @@ int main(void)
 	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
 	struct proto_map_object obj;
 	struct proto_map6_pub pub;
-	struct belief_map *sibling;
-	struct belief_map *other;
-	struct belief_map *clear;
+	struct seen sibling;
+	struct seen other;
+	struct seen clear;
 	unsigned char payload[PROTO_MSG_SLOT];
 	struct proto_msg_route route;
 	const struct proto_msg_name *names;
@@ -206,23 +252,17 @@ int main(void)
 		expect(seen2 == 1 && seen3 == 1 && seen4 == 1, "three logins announced once");
 	}
 	expect(bus_publish(0, &win, cells, &obj, 1, &pub, 1, 11, 22, NULL, 0) == 0, "publish");
-	sibling = belief_new(20, 20, 7);
-	expect(sibling != NULL, "sibling map");
-	if (sibling != NULL) {
-		expect(bus_apply(1, sibling, NULL, NULL) == 1, "sibling merge");
-		expect(belief_cells(sibling)[4u * 20u + 4u].terrain_id == 3u, "sibling terrain");
-		expect(belief_object_count(sibling) == 1u, "sibling object");
-	}
+	memset(&sibling, 0, sizeof sibling);
+	expect(bus_apply(1, take_view, &sibling) == 0, "sibling apply");
+	expect(sibling.calls == 1, "sibling copy");
+	expect(sibling.terrain40 == 3u, "sibling terrain");
+	expect(sibling.nobj == 1u && sibling.object_id == 42u, "sibling object");
 	{
-		struct belief_map *waiting = belief_new(20, 20, 7);
+		struct seen waiting;
 
-		expect(waiting != NULL, "waiting map");
-		if (waiting != NULL) {
-			expect(bus_apply(2, waiting, NULL, NULL) == 0, "other login waits for the ring");
-			expect(belief_cells(waiting)[4u * 20u + 4u].terrain_id == 0u,
-			       "other login is unchanged");
-		}
-		belief_free(waiting);
+		memset(&waiting, 0, sizeof waiting);
+		expect(bus_apply(2, take_view, &waiting) == 0, "other login waits for the ring");
+		expect(waiting.calls == 0, "other login is unchanged");
 	}
 	expect(bus_publish(3, &win, cells, &obj, 1, &pub, 1, 11, 22, NULL, 0) == 0,
 	       "flag clear publish");
@@ -252,13 +292,10 @@ int main(void)
 		expect(proto_msg_post(inbound.mem, PROTO_MSG_TYPE_VIEWPORT, 1, payload, length) == 0,
 		       "return post");
 	}
-	other = belief_new(20, 20, 7);
-	expect(other != NULL, "other map");
-	if (other != NULL) {
-		expect(wait_apply(2, other) == 1, "other login merge");
-		expect(belief_cells(other)[0].terrain_id == 1u, "other terrain");
-	}
-	clear = belief_new(20, 20, 7);
+	memset(&other, 0, sizeof other);
+	expect(wait_apply(2, &other) == 1, "other login copy");
+	expect(other.terrain0 == 1u, "other terrain");
+	memset(&clear, 0, sizeof clear);
 	if (rc == 1 && length >= sizeof route) {
 		struct timespec pause;
 
@@ -270,10 +307,9 @@ int main(void)
 		pause.tv_nsec = 20000000L;
 		nanosleep(&pause, NULL);
 	}
-	expect(bus_apply(3, clear, NULL, NULL) == 0, "flag clear ignores the copy");
-	if (clear != NULL)
-		expect(belief_cells(clear)[4u * 20u + 4u].terrain_id == 0u, "flag clear map");
-	expect(bus_apply(0, NULL, NULL, NULL) == 0, "null belief");
+	expect(bus_apply(3, take_view, &clear) == 0, "flag clear ignores the copy");
+	expect(clear.calls == 0, "flag clear map");
+	expect(bus_apply(0, NULL, NULL) == 0, "null callback");
 	bus_unbind(1);
 	{
 		unsigned char junk[PROTO_MSG_SLOT];
@@ -290,11 +326,8 @@ int main(void)
 		       "one caste unbind posts nothing");
 	}
 	expect(bus_publish(0, &win, cells, &obj, 1, &pub, 1, 12, 23, NULL, 0) == 0, "second publish");
-	if (sibling != NULL)
-		expect(bus_apply(1, sibling, NULL, NULL) == 0, "unbound sibling");
-	belief_free(sibling);
-	belief_free(other);
-	belief_free(clear);
+	expect(bus_apply(1, take_view, &sibling) == 0, "unbound sibling");
+	expect(sibling.calls == 1, "unbound sibling gets no copy");
 	{
 		struct proto_chat chat;
 		unsigned char raw[sizeof chat + 2];
@@ -509,7 +542,14 @@ int main(void)
 		expect(rc == 1 && got_n == rec_n && memcmp(got, rec, rec_n) == 0,
 		       "flag-clear player receives the inspect");
 		expect(bus_take_inspect(3, got, sizeof got, &got_n) == 0, "other player has no inspect");
-		expect(bus_apply(5, clear, NULL, NULL) == 0, "flag-clear inspect is not a viewport");
+		{
+			struct seen none;
+
+			memset(&none, 0, sizeof none);
+			expect(bus_apply(5, take_view, &none) == 0,
+			       "flag-clear inspect is not a viewport");
+			expect(none.calls == 0, "inspect did not deliver a viewport");
+		}
 
 		memset(rec, 0, sizeof rec);
 		memcpy(rec, &account, 8);
@@ -557,7 +597,7 @@ int main(void)
 	}
 	{
 		struct proto_msg_pack pack;
-		struct belief_map *recv;
+		struct seen recv;
 		unsigned char got[PROTO_MSG_SLOT];
 		struct proto_msg_route route;
 		const struct proto_msg_pack *held = NULL;
@@ -570,8 +610,7 @@ int main(void)
 		pack.object_id = 1049;
 		pack.count = 0;
 		pack.cap = 8;
-		recv = belief_new(20, 20, 7);
-		expect(recv != NULL, "pack receiver");
+		memset(&recv, 0, sizeof recv);
 		drain_out(outbound.mem);
 		bus_bind(6, 1, 20, 3, 1);
 		bus_bind(7, 1, 20, 3, 1);
@@ -586,7 +625,8 @@ int main(void)
 		}
 		expect(bus_publish(6, &win, cells, &obj, 1, &pub, 1, 40, 41, NULL, 0) == 0,
 		       "packless publish");
-		expect(bus_apply(7, recv, NULL, NULL) == 1, "cells arrive");
+		expect(bus_apply(7, take_view, &recv) == 0, "cells apply");
+		expect(recv.calls == 1 && recv.terrain40 == 3u, "cells arrive");
 		expect(wait_pull(outbound.mem, &got_type, &got_team, got, &got_n) == 1,
 		       "packless outbound");
 		if (got_n >= sizeof route) {
@@ -595,7 +635,10 @@ int main(void)
 		}
 		expect(bus_publish(6, &win, cells, &obj, 1, &pub, 1, 40, 41, &pack, 1) == 0,
 		       "pack publish");
-		expect(bus_apply(7, recv, NULL, NULL) == 1, "pack apply");
+		expect(bus_apply(7, take_view, &recv) == 0, "pack apply");
+		expect(recv.calls == 2 && recv.npack == 1 && recv.pack_id == 1049 &&
+			       recv.pack_count == 0,
+		       "empty hall pack on the copy");
 		expect(wait_pull(outbound.mem, &got_type, &got_team, got, &got_n) == 1,
 		       "pack outbound");
 		expect(got_n >= sizeof route, "pack outbound length");
@@ -609,7 +652,8 @@ int main(void)
 		}
 		expect(bus_publish(6, &win, cells, &obj, 1, &pub, 1, 40, 41, &pack, 1) == 0,
 		       "same pack publish");
-		expect(bus_apply(7, recv, NULL, NULL) == 0, "identical pack apply");
+		expect(bus_apply(7, take_view, &recv) == 0, "identical pack apply");
+		expect(recv.calls == 3, "identical viewport is delivered");
 		expect(wait_pull(outbound.mem, &got_type, &got_team, got, &got_n) == 1,
 		       "drain identical publish");
 		bus_unbind(6);
@@ -624,7 +668,6 @@ int main(void)
 			expect(login_type == 1u && login_id == 20u && sub_team == 0u,
 			       "pack team cleared");
 		}
-		belief_free(recv);
 	}
 	bus_unbind(0);
 	{

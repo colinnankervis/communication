@@ -15,14 +15,14 @@ A request on an agent socket is not posted.
 ## Reverse
 
 On pull, write the public frame (no dest header) on the socket
-that still owns the body named by actor_id. belief_map is not
+that still owns the body named by actor_id. team_map is not
 a gate. A body that left since the post is dropped. That drop
 is the local race and writes no second log row.
 
 ## Gates
 
 Flag-clear members still receive the request. Only viewport
-traffic is gated by belief_map. Team membership is the SELECT
+traffic is gated by team_map. Team membership is the SELECT
 already run at login.
 
 ## What stays

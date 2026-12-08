@@ -22,9 +22,11 @@ Spawn
 queue slab on fd 9. `--scaffold-fd` is the scaffold memfd on fd 16.
 The listener is fd 6. `--map-fd` is not a flag. `--supervisor-fd`
 is the unix socket back to the master, fd 3.
-`--config` is the game config. This daemon reads `ruleset_name`,
-`flush`, and `root_store_location` from it. The parent sets this
-process's working directory to `<game>/comm` before it runs.
+`--config` is the game config. This daemon reads `ruleset_name`
+from it. `flush` and `root_store_location` are left unread, and a
+repeated line of either is not an error. The parent sets this
+process's working directory to the game directory before it runs.
+It does not create `<game>/comm`.
 `/etc/gamed/communication.cnf`
 is described in `docs/etc-gamed.txt`.
 
@@ -64,15 +66,14 @@ It stitches a 9×9 for each actor from the present leaves that
 window touches. A cell whose leaf is absent, or whose world
 coordinate is outside the scaffold, is terrain 0 and watermark 0.
 Cells in a leaf image are leaf-local. The wire record is still one
-origin and 81 cells. Preview bytes are not sent and are not stored
-in belief. It receives actions and queues them on the leaf that
+origin and 81 cells. Preview bytes are not sent. It receives actions and queues them on the leaf that
 publishes the actor, under that leaf's mutex, then wakes the worker
 named by the leaf's owner. An ENTER with `spawn_len` 0, including
 a world suggestion (`have_spawn` 1), is posted on leaf 0. CLAIM and LEAVE
 with no published cell use leaf 0. An ENTER whose spawn string is
 set stays on the actor's published leaf. Simulation chooses the
 leaf for a world suggestion. An observation that cannot find
-the actor in a published leaf does not stitch or merge a window.
+the actor in a published leaf does not stitch a window.
 A player sends no bundle until that leaf publishes. A caste with
 no located actor still sends an empty bundle. The ENTER annex, the capability annex, and the scan
 text stay on the session. The leaf queue's `session_id` is the
@@ -91,8 +92,8 @@ leaf the actor has already left, with no `PROTO_RESULT_OK`, is
 not a view result. After that leaf publishes (its sequence
 advances and is even), a posted seq with no `PROTO_RESULT_OK`
 whose published cell names another leaf is resent there. The
-layout is `protocol/docs/architecture/scaffold.md`. The belief
-files are `map6.md`.
+layout is `protocol/docs/architecture/scaffold.md`. The viewport
+and the team map channel are `map6.md`.
 
 
 Login
@@ -108,7 +109,7 @@ game's active-player table. A non-expiring row, or a row with no
 expiry, is a denial. It re-reads the role from `core` and attaches
 the role it found. The client does not name a database or a role.
 Before the connection row, it reads `player_profile` for
-`display_name`, `belief_map`, `spawn_x`, and `spawn_y`. A missing
+`display_name`, `team_map`, `spawn_x`, and `spawn_y`. A missing
 row is a successful login with an empty HELLO name and no
 suggestion. `spawn_len` stays 0. When both coordinates are set,
 they are copied onto the ENTER annex as one absolute world cell.
@@ -116,9 +117,9 @@ A null, or only one of the two set, leaves the suggestion clear.
 An empty annex still plants on leaf 0. A database error on that
 read is a denial and does not write the connection. On success it logs the
 connection with `user_id` set and `agent_id` null. There is no
-`family_id`. The belief-map flag is read with that profile. HELLO
-still sends the display name. A player belief directory is
-`core.users.username`. The path is in map6.md.
+`family_id`. The team-map flag is read with that profile. HELLO
+still sends the display name. `core.users.username` is the name
+used when the profile has no display name.
 One account has one live socket. A second login
 for that account is closed and logged as disconnect_second_login.
 The display name is copied only when it is a letter followed by
@@ -127,7 +128,7 @@ leaves the HELLO name empty and the login still succeeds.
 
 An agent login looks up the same hash in this game's `agent`
 table. It skips every expiry check. On a match it reads
-`agent_profile.agent_name` for that agent before it logs the connection.
+`agent_profile.agent_name` and `team_map` for that agent before it logs the connection.
 A missing profile uses `agent.agent_name`. `spawn_len` stays 0.
 A database error on that read is a denial and does not write the
 connection. The connection row has `user_id` null and `agent_id`

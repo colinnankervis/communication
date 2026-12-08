@@ -1,7 +1,7 @@
 /* Read-only scaffold helpers. Communication maps fd 16 and copies
  * one leaf while its sequence is even and unchanged. Coordinates
  * in a leaf image are local. World is local plus the leaf origin.
- * Preview bytes are not copied onto a view or into belief.
+ * Preview bytes are not copied onto a view.
  */
 #ifndef COMMUNICATION_STITCH_H
 #define COMMUNICATION_STITCH_H

@@ -7,7 +7,7 @@
 #ifndef COMMUNICATION_BUS_H
 #define COMMUNICATION_BUS_H
 
-#include "belief.h"
+#include "message/bus.h"
 
 #include <stdint.h>
 
@@ -22,16 +22,16 @@ struct proto_map6_pub;
  */
 int bus_open(int read_fd, int write_fd);
 
-/* slot is the communication session. belief is 0 when the flag
+/* slot is the communication session. team_map is 0 when the flag
  * is clear: the session is recorded and map traffic is ignored.
  */
 void bus_bind(uint32_t slot, uint32_t login_type, uint64_t login_id,
-	      uint32_t team_id, int belief);
+	      uint32_t team_id, int team_map);
 void bus_unbind(uint32_t slot);
 
-/* After the local merge. Other sessions of this login are queued
- * here. Other team members are posted to the ring. A full ring
- * drops the copy. Returns 0.
+/* After a stitched window is sent. Other sessions of this login are
+ * queued here. Other team members are posted to the ring. A full
+ * ring drops the copy. Returns 0.
  */
 int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 		const struct proto_map6_cell *cells,
@@ -40,15 +40,13 @@ int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 		uint64_t generation, uint64_t sim_tick,
 		const struct proto_msg_pack *packs, uint32_t npack);
 
-/* Merge queued viewports into this session's map. 1 when the
- * image changed, 0 when it did not, -1 when a viewport was unusable.
- * NULL belief returns 0. on_change runs after a merge that changed
- * the image. NULL skips that call. A non-zero return from on_change
- * makes this function return -1.
+/* Hand each queued viewport to on_viewport. 0 when the inbox was
+ * drained, -1 when on_viewport returns non-zero. A clear flag
+ * returns 0. NULL on_viewport drops the copies. The payload is
+ * freed after the callback returns.
  */
-int bus_apply(uint32_t slot, struct belief_map *belief,
-	      int (*on_change)(void *ctx, const struct proto_view6_window *win,
-			       uint64_t generation, uint64_t sim_tick),
+int bus_apply(uint32_t slot,
+	      int (*on_viewport)(void *ctx, const unsigned char *payload, uint32_t length),
 	      void *ctx);
 
 /* Post a client chat record unchanged. team_id is this session's
@@ -69,7 +67,7 @@ void bus_note_actor(uint32_t slot, uint64_t actor_id);
 void bus_clear_actor(uint32_t slot, uint64_t actor_id);
 void bus_clear_actors(uint32_t slot);
 
-/* 1 when a bound session owns the id. belief_map is not consulted.
+/* 1 when a bound session owns the id. team_map is not consulted.
  * Desire matches an admitted actor. Inspect matches login type 1.
  */
 int bus_actor_dest(uint64_t actor_id, uint32_t *login_type, uint64_t *login_id);

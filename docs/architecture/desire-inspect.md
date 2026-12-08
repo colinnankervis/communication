@@ -31,7 +31,7 @@ the local race.
 
 ## Gates
 
-The belief_map flag does not gate desire or inspect. Only viewport
+The team_map flag does not gate desire or inspect. Only viewport
 publish and receive are gated. A flag-clear member may still send
 and receive these frames.
 
@@ -40,5 +40,5 @@ required to change team.
 
 ## What stays
 
-Viewport fan-out and local belief-map merge are unchanged.
+Viewport fan-out is unchanged. This process keeps no local map.
 Capability-request and CAP1 are unchanged.
