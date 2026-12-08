@@ -1,6 +1,6 @@
 /* Communication end of the two message rings.
  * One thread posts comm → message and pulls message → comm.
- * Session threads queue a viewport and merge what comes back.
+ * Session threads queue a viewport and forward what comes back.
  * With no rings open, every call does nothing.
  */
 
@@ -22,7 +22,7 @@
 
 struct bus_slot {
 	int on;
-	int belief;
+	int team_map;
 	uint32_t login_type;
 	uint64_t login_id;
 	uint32_t team_id;
@@ -259,12 +259,13 @@ static void deliver(const unsigned char *payload, uint32_t length, uint32_t team
 	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
 		struct bus_slot *slot = &slots[i];
 
-		if (!slot->on || !slot->belief || slot->team_id != team)
+		if (!slot->on || !slot->team_map || slot->team_id != team)
 			continue;
 		if (slot->login_type != route.dest_type || slot->login_id != route.dest_id)
 			continue;
-		/* The publishing session already merged. A colliding
-		 * slot index on another login still receives the copy.
+		/* The publishing session already sent its window. A
+		 * colliding slot index on another login still receives
+		 * the copy.
 		 */
 		if (i == route.source_slot && slot->login_type == route.source_type &&
 		    slot->login_id == route.source_id)
@@ -315,7 +316,7 @@ static void deliver_chat(const unsigned char *payload, uint32_t length)
 	pthread_mutex_unlock(&bus_mu);
 }
 
-/* The queued bytes are the public record. belief_map is not a gate.
+/* The queued bytes are the public record. team_map is not a gate.
  * A body or account that is not on a live slot is not queued.
  */
 static void deliver_record(const unsigned char *payload, uint32_t length, int inspect)
@@ -374,7 +375,7 @@ static void deliver_record(const unsigned char *payload, uint32_t length, int in
 	pthread_mutex_unlock(&bus_mu);
 }
 
-/* The queued bytes are the public request. belief_map is not a gate.
+/* The queued bytes are the public request. team_map is not a gate.
  * A body that is not on a live slot is not queued.
  */
 static void deliver_request(const unsigned char *payload, uint32_t length)
@@ -600,7 +601,7 @@ int bus_open(int read_fd, int write_fd)
 	return 0;
 }
 
-void bus_bind(uint32_t slot, uint32_t login_type, uint64_t login_id, uint32_t team_id, int belief)
+void bus_bind(uint32_t slot, uint32_t login_type, uint64_t login_id, uint32_t team_id, int team_map)
 {
 	int wake = 0;
 	int old_on = 0;
@@ -617,7 +618,7 @@ void bus_bind(uint32_t slot, uint32_t login_type, uint64_t login_id, uint32_t te
 	}
 	slot_clear(&slots[slot]);
 	slots[slot].on = 1;
-	slots[slot].belief = belief ? 1 : 0;
+	slots[slot].team_map = team_map ? 1 : 0;
 	slots[slot].login_type = login_type;
 	slots[slot].login_id = login_id;
 	slots[slot].team_id = team_id;
@@ -799,7 +800,7 @@ int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 	if (npack > 32u)
 		npack = 32u;
 	pthread_mutex_lock(&bus_mu);
-	if (!slots[slot].on || !slots[slot].belief || slots[slot].team_id == 0) {
+	if (!slots[slot].on || !slots[slot].team_map || slots[slot].team_id == 0) {
 		pthread_mutex_unlock(&bus_mu);
 		return 0;
 	}
@@ -857,14 +858,14 @@ int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 	length = (uint32_t)need;
 
 	pthread_mutex_lock(&bus_mu);
-	if (!slots[slot].on || !slots[slot].belief || slots[slot].team_id != team_id ||
+	if (!slots[slot].on || !slots[slot].team_map || slots[slot].team_id != team_id ||
 	    slots[slot].login_id != login_id || slots[slot].login_type != login_type) {
 		pthread_mutex_unlock(&bus_mu);
 		free(packed);
 		return 0;
 	}
 	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
-		if (i == slot || !slots[i].on || !slots[i].belief)
+		if (i == slot || !slots[i].on || !slots[i].team_map)
 			continue;
 		if (slots[i].login_type != login_type || slots[i].login_id != login_id)
 			continue;
@@ -888,68 +889,20 @@ int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 	return 0;
 }
 
-static int apply_one(struct belief_map *belief, const unsigned char *payload, uint32_t length)
-{
-	struct proto_msg_route route;
-	struct proto_map6_pub *pubs = NULL;
-	const struct proto_map_object *objs;
-	const struct proto_msg_name *names;
-	const struct proto_msg_pack *packs = NULL;
-	uint32_t npack = 0;
-	uint32_t i;
-	int changed;
-	int pack_changed = 0;
-
-	if (length < sizeof route)
-		return 0;
-	memcpy(&route, payload, sizeof route);
-	if (proto_msg_viewport_ok(payload, length, route.nobj, &npack, &packs) != 0)
-		return 0;
-	objs = (const struct proto_map_object *)(payload + sizeof route);
-	names = (const struct proto_msg_name *)(objs + route.nobj);
-	if (route.nobj > 0) {
-		pubs = calloc(route.nobj, sizeof *pubs);
-		if (pubs == NULL)
-			return -1;
-		for (i = 0; i < route.nobj; i++) {
-			pubs[i].object_id = objs[i].object_id;
-			if (names[i].name_len == 0 || names[i].name_len > PROTO_MAP6_NAME_MAX)
-				continue;
-			pubs[i].name_len = names[i].name_len;
-			memcpy(pubs[i].name, names[i].name, names[i].name_len);
-		}
-	}
-	changed = belief_merge(belief, &route.win, route.cells, PROTO_VIEW6_CELLS, objs,
-			       route.nobj, pubs, route.nobj, route.generation, route.sim_tick);
-	free(pubs);
-	if (changed < 0)
-		return changed;
-	if (npack > 0) {
-		pack_changed = belief_remember_packs(belief, packs, npack);
-		if (pack_changed < 0)
-			return -1;
-	}
-	if (changed == 0 && pack_changed > 0)
-		return 1;
-	return changed;
-}
-
-int bus_apply(uint32_t slot, struct belief_map *belief,
-	      int (*on_change)(void *ctx, const struct proto_view6_window *win,
-			       uint64_t generation, uint64_t sim_tick),
+int bus_apply(uint32_t slot,
+	      int (*on_viewport)(void *ctx, const unsigned char *payload, uint32_t length),
 	      void *ctx)
 {
 	unsigned char *inbox[BUS_INBOX];
 	uint32_t lens[BUS_INBOX];
 	uint32_t n = 0;
 	uint32_t i;
-	int changed = 0;
 	int bad = 0;
 
-	if (belief == NULL || !bus_on || slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+	if (!bus_on || slot >= PROTO_CONTROL_REGION_SESSION_CAP)
 		return 0;
 	pthread_mutex_lock(&bus_mu);
-	if (slots[slot].on && slots[slot].belief) {
+	if (slots[slot].on && slots[slot].team_map) {
 		n = slots[slot].inbox_n;
 		for (i = 0; i < n; i++) {
 			inbox[i] = slots[slot].inbox[i];
@@ -961,24 +914,14 @@ int bus_apply(uint32_t slot, struct belief_map *belief,
 	}
 	pthread_mutex_unlock(&bus_mu);
 	for (i = 0; i < n; i++) {
-		int rc = apply_one(belief, inbox[i], lens[i]);
-
-		if (rc > 0 && on_change != NULL && lens[i] >= sizeof(struct proto_msg_route)) {
-			struct proto_msg_route route;
-
-			memcpy(&route, inbox[i], sizeof route);
-			if (on_change(ctx, &route.win, route.generation, route.sim_tick) != 0)
-				rc = -1;
-		}
-		free(inbox[i]);
-		if (rc < 0)
+		if (on_viewport != NULL &&
+		    on_viewport(ctx, inbox[i], lens[i]) != 0)
 			bad = 1;
-		else if (rc > 0)
-			changed = 1;
+		free(inbox[i]);
 	}
 	if (bad)
 		return -1;
-	return changed;
+	return 0;
 }
 
 int bus_post_chat(uint32_t slot, const void *payload, uint32_t length)

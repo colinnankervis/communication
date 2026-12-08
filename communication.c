@@ -18,10 +18,10 @@
  * membership after that login. On
  * success a player login asks the simulation to place that account's
  * object, then this process sends one view HELLO, one snapshot, and
- * one actions message. A ruleset6 login whose belief map was opened
- * also receives an account frame and keeps that map. A login on a
- * team whose map was not opened receives the frame with the team
- * name and belief_map 0. A clear flag with no team does not. An
+ * one actions message. A ruleset6 login with team_map set
+ * also receives an account frame. A login on a
+ * team with the flag clear receives the frame with the team
+ * name and team_map 0. A clear flag with no team does not. An
  * agent does not ENTER. It still receives
  * HELLO and the snapshot. send_observation already
  * copies the map when the account has no body. entered stays 0, so
@@ -133,7 +133,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "belief.h"
 #include "bus.h"
 #include "message/bus.h"
 #include "stitch.h"
@@ -266,10 +265,10 @@ struct job_result {
 	 * Not the HELLO name. The column is VARCHAR(64).
 	 */
 	char caste_name[65];
-	/* Player belief directory. core.users.username, not the display name. */
+	/* core.users.username. Used when the profile has no display name. */
 	char store_name[PROTO_USERNAME_MAX + 1u];
 	char spawn[64];
-	uint8_t belief_map;
+	uint8_t team_map;
 	/* Both player_profile coordinates set. Absolute world cell. */
 	uint8_t have_spawn;
 	int32_t world_x;
@@ -286,8 +285,6 @@ struct job_result {
 };
 
 static const char *game_database;
-static int belief_flush_on;
-static char belief_store[256];
 static uint64_t catalog_id;
 static const struct sim_ruleset *ruleset;
 static void *scaffold_base;
@@ -939,9 +936,8 @@ static void take_name(struct job_result *result, const char *text,
 	result->name_len = (uint8_t)len;
 }
 
-/* The player belief directory is core.users.username.
- * The display name stays the HELLO name and is not the path.
- * A missing grant or a name that cannot be a path leaves the store name empty.
+/* core.users.username. Used when the profile has no display name.
+ * A missing grant or a name that cannot be stored leaves it empty.
  * Login continues either way.
  */
 static void fill_login_name(MYSQL *db, uint64_t user_id, struct job_result *result)
@@ -959,7 +955,7 @@ static void fill_login_name(MYSQL *db, uint64_t user_id, struct job_result *resu
 	if (st == NULL)
 		return;
 	if (mysql_stmt_prepare(st, sql, (unsigned long)(sizeof sql - 1u)) != 0) {
-		note("belief name: errno %d\n", mysql_stmt_errno(st));
+		note("login name: errno %d\n", mysql_stmt_errno(st));
 		mysql_stmt_close(st);
 		return;
 	}
@@ -976,7 +972,7 @@ static void fill_login_name(MYSQL *db, uint64_t user_id, struct job_result *resu
 	out.is_null = &name_null;
 	if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_bind_result(st, &out) != 0 ||
 	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
-		note("belief name: errno %d\n", mysql_stmt_errno(st));
+		note("login name: errno %d\n", mysql_stmt_errno(st));
 		mysql_stmt_close(st);
 		return;
 	}
@@ -1017,7 +1013,7 @@ static int load_player_profile(MYSQL *db, uint64_t user_id, struct job_result *r
 
 	result->identity_kind = (uint16_t)PROTO_IDENTITY_PLAYER;
 	n = snprintf(sql, sizeof sql,
-		"SELECT display_name, belief_map, spawn_x, spawn_y FROM `%s`.player_profile "
+		"SELECT display_name, team_map, spawn_x, spawn_y FROM `%s`.player_profile "
 		"WHERE user_id = ?",
 		game_database);
 	if (n < 0 || (size_t)n >= sizeof sql)
@@ -1070,7 +1066,7 @@ static int load_player_profile(MYSQL *db, uint64_t user_id, struct job_result *r
 		return -1;
 	take_name(result, name, name_len, name_null);
 	if (!flag_null && flag == 1)
-		result->belief_map = 1;
+		result->team_map = 1;
 	if (!spawn_x_null && !spawn_y_null) {
 		result->have_spawn = 1;
 		result->world_x = spawn_x;
@@ -1098,7 +1094,7 @@ static int load_agent_profile(MYSQL *db, uint64_t agent_id, struct job_result *r
 
 	result->identity_kind = (uint16_t)PROTO_IDENTITY_AGENT;
 	n = snprintf(sql, sizeof sql,
-		"SELECT agent_name, belief_map FROM `%s`.agent_profile WHERE agent_id = ?",
+		"SELECT agent_name, team_map FROM `%s`.agent_profile WHERE agent_id = ?",
 		game_database);
 	if (n < 0 || (size_t)n >= sizeof sql)
 		return -1;
@@ -1144,7 +1140,7 @@ static int load_agent_profile(MYSQL *db, uint64_t agent_id, struct job_result *r
 		return -1;
 	take_name(result, name, name_len, name_null);
 	if (!flag_null && flag == 1)
-		result->belief_map = 1;
+		result->team_map = 1;
 	return 0;
 }
 
@@ -2210,21 +2206,22 @@ static int send_view(int fd, uint16_t type, const void *payload, uint32_t nbytes
 	return write_full(fd, payload, nbytes);
 }
 
-static void copy_live(const struct belief_map *belief, uint8_t live[PROTO_SCAFFOLD_LEAVES])
+/* Scaffold geometry, once per session. live[] stays zero. */
+static int send_leaf_grid(int fd, uint64_t world_gen)
 {
 	struct proto_view_leaf_grid grid;
+	const struct proto_scaffold_mem_hdr *hdr;
 
-	memset(live, 0, PROTO_SCAFFOLD_LEAVES);
-	if (belief_fill_grid(belief, &grid) == 0)
-		memcpy(live, grid.live, PROTO_SCAFFOLD_LEAVES);
-}
-
-static int send_leaf_grid(int fd, const struct belief_map *belief)
-{
-	struct proto_view_leaf_grid grid;
-
-	if (belief_fill_grid(belief, &grid) != 0)
+	memset(&grid, 0, sizeof grid);
+	if (scaffold_base == NULL ||
+	    scaffold_hdr(scaffold_base, scaffold_bytes, &hdr) != 0)
 		return 0;
+	if (hdr->leaf_count > 65535u)
+		return 0;
+	grid.leaves_wide = hdr->leaves_wide;
+	grid.side = hdr->side;
+	grid.leaf_count = (uint16_t)hdr->leaf_count;
+	grid.world_gen = world_gen;
 	return send_view(fd, (uint16_t)PROTO_VIEW_LEAF_GRID, &grid, (uint32_t)sizeof grid);
 }
 
@@ -3919,7 +3916,7 @@ done:
 }
 
 static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_gen, int *have_base,
-			  struct belief_map *belief)
+			  int team_map, uint64_t *sent_world, int *grid_sent)
 {
 	const struct proto_scaffold_mem_hdr *hdr;
 	struct held_leaf held[PROTO_SCAFFOLD_LEAVES];
@@ -3932,7 +3929,6 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 	uint32_t failed_mask = 0;
 	uint32_t i;
 	int caste = 0;
-	int dirty = 0;
 	int rc = -1;
 	uint64_t fingerprint;
 
@@ -4027,7 +4023,6 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 		struct proto_frame frame;
 		uint64_t leaf_max = 0;
 		uint64_t wire_gen;
-		uint8_t live_before[PROTO_SCAFFOLD_LEAVES];
 		int32_t world_side = 0;
 		const struct proto_scaffold_mem_hdr *shdr = NULL;
 
@@ -4047,7 +4042,6 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 				leaf_max = chunk->generation;
 		}
 		wire_gen = wire_generation(slot, leaf_max);
-		copy_live(belief, live_before);
 		pack_cap = (uint32_t)sizeof bundle +
 			   nactors * ((uint32_t)sizeof(struct proto_view_bundle_entry) +
 				      COMM_ENTRY_MAX);
@@ -4081,7 +4075,7 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 			uint32_t s;
 			uint32_t start;
 			int have_offers = 0;
-			int pack_changed = 0;
+			int publish_window = 0;
 			uint64_t generation = 0;
 			uint64_t sim_tick = 0;
 			uint64_t world_version = 0;
@@ -4090,9 +4084,7 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 
 			/* Not in a published leaf yet. wait_applied returns
 			 * when the command leaves the queue, before that
-			 * publish. Do not invent world (0, 0): that center
-			 * was the old spawn, and merging it writes blank
-			 * corner leaves the simulation never generates.
+			 * publish. Do not invent world (0, 0).
 			 */
 			if (held_actor(held, nheld, actors[i], caste, &cx, &cy, &actor_leaf) != 0)
 				continue;
@@ -4101,14 +4093,25 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 				free(pack);
 				goto out;
 			}
-			/* A missed copy of every present leaf reports
-			 * world_gen 0. Publishing that clears a map
-			 * whose generation is already known.
+			/* A missed copy reports world_gen 0. After a real
+			 * generation was sent, that window is not sent
+			 * and not published. The snapshot cells stay the
+			 * stitch.
 			 */
-			if (win.world_gen == 0 && belief != NULL && belief_world_gen(belief) != 0)
+			if (win.world_gen == 0 && sent_world != NULL && *sent_world != 0)
 				continue;
-			if (belief != NULL)
-				belief_hold_terrain(belief, cells, PROTO_VIEW6_CELLS);
+			if (win.world_gen != 0) {
+				if (grid_sent != NULL && !*grid_sent) {
+					if (send_leaf_grid(fd, win.world_gen) != 0) {
+						free(pack);
+						goto out;
+					}
+					*grid_sent = 1;
+				}
+				if (sent_world != NULL)
+					*sent_world = win.world_gen;
+				publish_window = 1;
+			}
 			win.publisher = caste ? actors[i] : 0;
 			if (gather_shown(held, nheld, win.origin_x, win.origin_y, world_side, shown,
 					 shown_pubs, &nshown) != 0) {
@@ -4149,32 +4152,10 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 				nmsg = fill_msg_packs(msg_packs, 32, shown, nshown, pack_ptrs,
 						      npack_ptrs);
 			}
-			if (belief != NULL) {
-				int changed = belief_merge(belief, &win, cells, PROTO_VIEW6_CELLS,
-							   shown, nshown, shown_pubs, nshown,
-							   generation, sim_tick);
-
-				if (changed < 0) {
-					free(pack);
-					goto out;
-				}
-				if (nmsg > 0) {
-					pack_changed = belief_remember_packs(belief, msg_packs, nmsg);
-					if (pack_changed < 0) {
-						free(pack);
-						goto out;
-					}
-				}
-				if (changed > 0 || pack_changed > 0) {
-					if (changed > 0)
-						dirty = 1;
-					if (slot >= 0)
-						(void)bus_publish((uint32_t)slot, &win, cells, shown,
-								  nshown, shown_pubs, nshown,
-								  generation, sim_tick,
-								  nmsg != 0 ? msg_packs : NULL, nmsg);
-				}
-			}
+			if (publish_window && team_map && slot >= 0)
+				(void)bus_publish((uint32_t)slot, &win, cells, shown, nshown,
+						  shown_pubs, nshown, generation, sim_tick,
+						  nmsg != 0 ? msg_packs : NULL, nmsg);
 			memset(&snap, 0, sizeof snap);
 			snap.generation = wire_gen;
 			snap.cell_count = PROTO_VIEW6_CELLS;
@@ -4266,17 +4247,7 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 			}
 			free(pack);
 		}
-		if (belief != NULL) {
-			uint8_t live_after[PROTO_SCAFFOLD_LEAVES];
-
-			copy_live(belief, live_after);
-			if (memcmp(live_before, live_after, sizeof live_before) != 0 &&
-			    send_leaf_grid(fd, belief) != 0)
-				goto out;
-		}
 	}
-	if (dirty)
-		(void)belief_flush(belief);
 	if (have_base != NULL)
 		*have_base = 1;
 	rc = 0;
@@ -4288,7 +4259,7 @@ out:
 }
 
 static int send_observation(int fd, int slot, uint64_t observer, uint64_t *sent_gen, int *have_base,
-			    struct belief_map *belief)
+			    int team_map, uint64_t *sent_world, int *grid_sent)
 {
 	struct proto_view_snapshot snap;
 
@@ -4325,7 +4296,8 @@ static int send_observation(int fd, int slot, uint64_t observer, uint64_t *sent_
 			return -1;
 		return 0;
 	}
-	return send_map6_view(fd, slot, observer, sent_gen, have_base, belief);
+	return send_map6_view(fd, slot, observer, sent_gen, have_base, team_map, sent_world,
+			      grid_sent);
 }
 
 /* The actions record is inside the snapshot payload. The ids follow,
@@ -5621,8 +5593,7 @@ static int take_commands(int fd, uint32_t session, uint32_t nbytes, uint32_t *se
 	return TAKE_REFUSED;
 }
 
-static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_out,
-			struct belief_map *belief, int *share_live)
+static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_out)
 {
 	struct proto_frame frame;
 	struct proto_view_command cmd;
@@ -5707,69 +5678,6 @@ static int take_command(int fd, uint32_t session, uint64_t actor, uint32_t *seq_
 			      (uint32_t)sizeof reply) != 0)
 			return -1;
 		return TAKE_GM;
-	}
-	if (frame.type == (uint16_t)PROTO_VIEW_MAP_REQUEST) {
-		struct proto_view_map_request req;
-		const struct proto_view_map_request *use = NULL;
-		struct belief_frame *frames = NULL;
-		uint32_t count = 0;
-		uint32_t i;
-		int leaf_sel = -1;
-		int selected = 0;
-
-		if (frame.nbytes == 0) {
-			use = NULL;
-		} else if (frame.nbytes == (uint32_t)sizeof req) {
-			int body_leaf = -1;
-
-			memset(&req, 0, sizeof req);
-			if (read_full(fd, &req, sizeof req) != 0 ||
-			    (req.have_base != 0 && req.have_base != 1)) {
-				send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
-				return -1;
-			}
-			if (req.reserved == PROTO_VIEW_LEAF_BODY && scaffold_base != NULL) {
-				uint32_t leaf = 0;
-				int caste = (uint32_t)session < PROTO_CONTROL_REGION_SESSION_CAP &&
-					    conns[session].agent;
-
-				if (scaffold_find_actor(scaffold_base, scaffold_bytes, actor, caste,
-							&leaf, NULL, NULL) == 0)
-					body_leaf = (int)leaf;
-			}
-			selected = belief_select_leaf(belief, req.reserved, body_leaf, &leaf_sel);
-			if (selected < 0) {
-				send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
-				return -1;
-			}
-			use = &req;
-		} else {
-			send_reject(fd, PROTO_VIEW_REJECT_BAD_FIELD, 0, NULL);
-			return -1;
-		}
-		if (belief == NULL)
-			return TAKE_MAP;
-		if (send_leaf_grid(fd, belief) != 0)
-			return -1;
-		if (selected > 0) {
-			if (share_live != NULL)
-				*share_live = 1;
-			return TAKE_MAP;
-		}
-		if (belief_encode(belief, use, leaf_sel, &frames, &count) != 0) {
-			belief_frames_free(frames, count);
-			return -1;
-		}
-		for (i = 0; i < count; i++) {
-			if (send_view(fd, frames[i].type, frames[i].bytes, frames[i].nbytes) != 0) {
-				belief_frames_free(frames, count);
-				return -1;
-			}
-		}
-		belief_frames_free(frames, count);
-		if (share_live != NULL)
-			*share_live = 1;
-		return TAKE_MAP;
 	}
 	if (frame.type == PROTO_VIEW_COMMANDS)
 		return take_commands(fd, session, frame.nbytes, seq_out);
@@ -6286,7 +6194,7 @@ static uint64_t map_generation(void)
 }
 
 static int watch_generation(int fd, int slot, uint64_t observer, uint64_t *sent_gen, int *have_base,
-			    struct belief_map *belief)
+			    int team_map, uint64_t *sent_world, int *grid_sent)
 {
 	uint64_t now;
 	uint64_t got = 0;
@@ -6296,7 +6204,8 @@ static int watch_generation(int fd, int slot, uint64_t observer, uint64_t *sent_
 	now = map_generation();
 	if (now == *sent_gen)
 		return 0;
-	if (send_observation(fd, slot, observer, &got, have_base, belief) != 0)
+	if (send_observation(fd, slot, observer, &got, have_base, team_map, sent_world,
+			     grid_sent) != 0)
 		return -1;
 	*sent_gen = got;
 	return 0;
@@ -6458,7 +6367,7 @@ static void deny_frame(int fd, const char *why)
 	submit_job(JOB_DENIAL, NULL, 0, 0, ip, why, NULL);
 }
 
-static int send_account(int fd, const struct job_result *result, int belief_on)
+static int send_account(int fd, const struct job_result *result)
 {
 	struct proto_view_account body;
 	uint8_t raw[sizeof body + PROTO_TEAM_NAME_MAX];
@@ -6468,11 +6377,11 @@ static int send_account(int fd, const struct job_result *result, int belief_on)
 		return -1;
 	memset(&body, 0, sizeof body);
 	memset(raw, 0, sizeof raw);
-	body.belief_map = belief_on ? 1 : 0;
+	body.team_map = result->team_map ? 1 : 0;
 	if (result->team_len > 0 && result->team_len <= PROTO_TEAM_NAME_MAX &&
 	    proto_team_name_ok((const uint8_t *)result->team_name, result->team_len))
 		body.team_len = result->team_len;
-	if (body.belief_map == 0 && body.team_len == 0)
+	if (body.team_map == 0 && body.team_len == 0)
 		return 0;
 	memcpy(raw, &body, sizeof body);
 	n = (uint32_t)sizeof body;
@@ -6483,109 +6392,304 @@ static int send_account(int fd, const struct job_result *result, int belief_on)
 	return send_view(fd, (uint16_t)PROTO_VIEW_ACCOUNT, raw, n);
 }
 
-static void belief_line(const char *line)
-{
-	note("%s\n", line);
-}
-
-/* NULL when the flag is clear, the ruleset is not ruleset6, or the
- * published image cannot be sized. A file error keeps the RAM image.
- */
-static struct belief_map *open_belief(const struct job_result *result)
-{
-	struct belief_map *map;
-	const struct proto_scaffold_mem_hdr *hdr;
-	uint64_t world_gen;
-
-	if (result == NULL || result->belief_map != 1)
-		return NULL;
-	if (ruleset == NULL || ruleset->name == NULL || strcmp(ruleset->name, "ruleset6") != 0)
-		return NULL;
-	if (scaffold_base == NULL || scaffold_hdr(scaffold_base, scaffold_bytes, &hdr) != 0)
-		return NULL;
-	world_gen = scaffold_world_gen(scaffold_base, scaffold_bytes);
-	map = belief_leaves_new(hdr->side, hdr->leaves_wide, world_gen);
-	if (map == NULL) {
-		note("belief map was not sized\n");
-		return NULL;
-	}
-	belief_set_note(belief_line);
-	/* The caste frame has not arrived. An agent directory is bound
-	 * after registration. A player directory is the account name.
-	 * A clear flag never reaches here. No single world file is written.
-	 */
-	if (!result->agent) {
-		if (belief_flush_on && result->store_len > 0 && belief_store[0] != '\0') {
-			if (belief_set_leaves(map, 0, result->store_name, NULL, belief_store, 1) !=
-				    0 ||
-			    belief_open(map) != 0)
-				note("belief map file was not opened\n");
-		} else if (belief_flush_on)
-			note("belief map stays in memory\n");
-	}
-	return map;
-}
-
-/* After registration, before the first observation. caste_id 0 stays
- * in RAM. A failed bind keeps the RAM map and leaves the login open.
- */
-static void bind_agent_belief(struct belief_map *belief, int slot,
-			      const struct job_result *result, const char *caste_name)
-{
-	uint32_t caste_id = 0;
-
-	if (belief == NULL || result == NULL || !result->agent || !belief_flush_on)
-		return;
-	pthread_mutex_lock(&conn_mu);
-	if (slot >= 0 && (uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP && conns[slot].on)
-		caste_id = conns[slot].caste_id;
-	pthread_mutex_unlock(&conn_mu);
-	if (caste_id == 0)
-		return;
-	if (result->name_len == 0 || belief_store[0] == '\0') {
-		note("belief map stays in memory\n");
-		return;
-	}
-	if (caste_name == NULL || caste_name[0] == '\0' ||
-	    belief_set_leaves(belief, 1, result->display_name, caste_name, belief_store, 1) != 0 ||
-	    belief_open(belief) != 0)
-		note("belief map file was not opened\n");
-}
-
 struct team_push {
 	int fd;
-	struct belief_map *belief;
 	int live;
+	uint64_t *sent_world;
 };
 
-/* The client cache learns a teammate window from this map frame.
- * A player session is live after the first observation. An agent
- * session stays quiet until its map request has been answered, so
- * a delta cannot arrive in the middle of that image.
- */
-static int push_team_window(void *ctx, const struct proto_view6_window *win,
-			    uint64_t generation, uint64_t sim_tick)
-{
-	struct team_push *push = ctx;
-	struct belief_frame *frames = NULL;
-	uint32_t count = 0;
-	uint32_t i;
+/* One MAP_DELTA body. Flushed when the next op would pass PROTO_DELTA_MAX. */
+struct opbuf {
+	uint8_t bytes[PROTO_DELTA_MAX];
+	uint32_t at;
+	uint32_t ops;
+};
 
-	if (push == NULL || !push->live || push->belief == NULL)
+static int pack_one_delta(unsigned char **out, uint32_t *out_n,
+			  const struct proto_view6_window *win, uint64_t generation,
+			  uint64_t sim_tick, const uint8_t *ops, uint32_t at, uint32_t op_count)
+{
+	struct proto_view_map_delta hdr;
+	struct proto_view6_window head;
+	size_t n;
+	unsigned char *buf;
+
+	memset(&hdr, 0, sizeof hdr);
+	head = *win;
+	head.world_gen = win->world_gen;
+	head.reserved0 = 0;
+	head.reserved1 = 0;
+	hdr.world_gen = win->world_gen;
+	hdr.generation = generation;
+	hdr.op_count = op_count;
+	hdr.ruleset_id = 6u;
+	hdr.sim_tick = sim_tick;
+	n = sizeof hdr + sizeof head + (size_t)at;
+	if (n > UINT32_MAX)
+		return -1;
+	buf = malloc(n);
+	if (buf == NULL)
+		return -1;
+	memcpy(buf, &hdr, sizeof hdr);
+	memcpy(buf + sizeof hdr, &head, sizeof head);
+	if (at != 0)
+		memcpy(buf + sizeof hdr + sizeof head, ops, at);
+	*out = buf;
+	*out_n = (uint32_t)n;
+	return 0;
+}
+
+/* 0 sent, or the buffer was empty. -1 the socket write failed.
+ * -2 the frame could not be built.
+ */
+static int flush_ops(int fd, const struct proto_view6_window *win, uint64_t generation,
+		     uint64_t sim_tick, struct opbuf *buf)
+{
+	unsigned char *bytes = NULL;
+	uint32_t nbytes = 0;
+	int rc;
+
+	if (buf->ops == 0)
 		return 0;
-	if (belief_encode_window(push->belief, win, generation, sim_tick, &frames, &count) != 0) {
-		belief_frames_free(frames, count);
-		note("team map was not sent\n");
-		return 0;
+	if (pack_one_delta(&bytes, &nbytes, win, generation, sim_tick, buf->bytes, buf->at,
+			   buf->ops) != 0)
+		return -2;
+	rc = send_view(fd, (uint16_t)PROTO_VIEW_MAP_DELTA, bytes, nbytes);
+	free(bytes);
+	buf->at = 0;
+	buf->ops = 0;
+	if (rc != 0)
+		return -1;
+	return 0;
+}
+
+static int append_cell_op(struct opbuf *buf, const struct proto_map6_cell *cell)
+{
+	struct proto_delta_op op;
+	uint32_t need = (uint32_t)sizeof op + (uint32_t)sizeof *cell;
+
+	if (buf->at > PROTO_DELTA_MAX - need)
+		return -1;
+	memset(&op, 0, sizeof op);
+	op.code = (uint16_t)PROTO_DELTA_CELL_REPLACE;
+	op.nbytes = (uint32_t)sizeof *cell;
+	memcpy(buf->bytes + buf->at, &op, sizeof op);
+	buf->at += (uint32_t)sizeof op;
+	memcpy(buf->bytes + buf->at, cell, sizeof *cell);
+	buf->at += (uint32_t)sizeof *cell;
+	buf->ops++;
+	return 0;
+}
+
+static int append_object_op(struct opbuf *buf, const struct proto_map_object *obj,
+			    const struct proto_msg_name *name)
+{
+	struct proto_delta_op op;
+	uint16_t name_len = 0;
+	uint16_t name_reserved = 0;
+	uint32_t pad_n;
+	uint32_t body;
+	uint32_t need;
+
+	if (name != NULL && name->name_len > 0 && name->name_len <= PROTO_VIEW_NAME_MAX)
+		name_len = name->name_len;
+	pad_n = (4u - ((uint32_t)name_len % 4u)) % 4u;
+	body = (uint32_t)sizeof *obj + 4u + (uint32_t)name_len + pad_n;
+	need = (uint32_t)sizeof op + body;
+	if (need > PROTO_DELTA_MAX || buf->at > PROTO_DELTA_MAX - need)
+		return -1;
+	memset(&op, 0, sizeof op);
+	op.code = (uint16_t)PROTO_DELTA_OBJECT_REPLACE;
+	op.nbytes = body;
+	memcpy(buf->bytes + buf->at, &op, sizeof op);
+	buf->at += (uint32_t)sizeof op;
+	memcpy(buf->bytes + buf->at, obj, sizeof *obj);
+	buf->at += (uint32_t)sizeof *obj;
+	memcpy(buf->bytes + buf->at, &name_len, sizeof name_len);
+	buf->at += (uint32_t)sizeof name_len;
+	memcpy(buf->bytes + buf->at, &name_reserved, sizeof name_reserved);
+	buf->at += (uint32_t)sizeof name_reserved;
+	if (name_len != 0) {
+		memcpy(buf->bytes + buf->at, name->name, name_len);
+		buf->at += name_len;
 	}
-	for (i = 0; i < count; i++) {
-		if (send_view(push->fd, frames[i].type, frames[i].bytes, frames[i].nbytes) != 0) {
-			belief_frames_free(frames, count);
-			return -1;
+	if (pad_n != 0) {
+		memset(buf->bytes + buf->at, 0, pad_n);
+		buf->at += pad_n;
+	}
+	buf->ops++;
+	return 0;
+}
+
+/* Wire body is 28 bytes: two ids, kind, quantity, name_len 0, reserved 0.
+ * A struct of those fields pads to 32, and the agent rejects any other
+ * length when name_len is 0. account is the container object id.
+ */
+static int append_cargo_op(struct opbuf *buf, uint64_t account, uint64_t object, uint32_t kind,
+			   int32_t qty)
+{
+	struct proto_delta_op op;
+	unsigned char raw[28];
+	uint32_t need = (uint32_t)sizeof op + 28u;
+
+	if (buf->at > PROTO_DELTA_MAX - need)
+		return -1;
+	memset(&op, 0, sizeof op);
+	memset(raw, 0, sizeof raw);
+	op.code = (uint16_t)PROTO_DELTA_CARGO_REPLACE;
+	op.nbytes = 28u;
+	memcpy(raw + 0, &account, sizeof account);
+	memcpy(raw + 8, &object, sizeof object);
+	memcpy(raw + 16, &kind, sizeof kind);
+	memcpy(raw + 20, &qty, sizeof qty);
+	memcpy(buf->bytes + buf->at, &op, sizeof op);
+	buf->at += (uint32_t)sizeof op;
+	memcpy(buf->bytes + buf->at, raw, sizeof raw);
+	buf->at += 28u;
+	buf->ops++;
+	return 0;
+}
+
+static int fit_cell(int fd, const struct proto_view6_window *win, uint64_t generation,
+		    uint64_t sim_tick, struct opbuf *buf, const struct proto_map6_cell *cell)
+{
+	int rc;
+
+	if (append_cell_op(buf, cell) == 0)
+		return 0;
+	if (buf->ops == 0)
+		return -2;
+	rc = flush_ops(fd, win, generation, sim_tick, buf);
+	if (rc != 0)
+		return rc;
+	if (append_cell_op(buf, cell) != 0)
+		return -2;
+	return 0;
+}
+
+static int fit_object(int fd, const struct proto_view6_window *win, uint64_t generation,
+		      uint64_t sim_tick, struct opbuf *buf, const struct proto_map_object *obj,
+		      const struct proto_msg_name *name)
+{
+	int rc;
+
+	if (append_object_op(buf, obj, name) == 0)
+		return 0;
+	if (buf->ops == 0)
+		return -2;
+	rc = flush_ops(fd, win, generation, sim_tick, buf);
+	if (rc != 0)
+		return rc;
+	if (append_object_op(buf, obj, name) != 0)
+		return -2;
+	return 0;
+}
+
+static int fit_cargo(int fd, const struct proto_view6_window *win, uint64_t generation,
+		     uint64_t sim_tick, struct opbuf *buf, uint64_t account, uint64_t object,
+		     uint32_t kind, int32_t qty)
+{
+	int rc;
+
+	if (append_cargo_op(buf, account, object, kind, qty) == 0)
+		return 0;
+	if (buf->ops == 0)
+		return -2;
+	rc = flush_ops(fd, win, generation, sim_tick, buf);
+	if (rc != 0)
+		return rc;
+	if (append_cargo_op(buf, account, object, kind, qty) != 0)
+		return -2;
+	return 0;
+}
+
+/* 0 the window was sent, skipped, or could not be packed. -1 the
+ * socket write failed. A generation-0 window is skipped once this
+ * session has sent a real generation.
+ */
+static int send_team_viewport(int fd, const unsigned char *payload, uint32_t length,
+			      const uint64_t *sent_world)
+{
+	const struct proto_msg_route *route;
+	const struct proto_map_object *objs = NULL;
+	const struct proto_msg_name *names = NULL;
+	const struct proto_msg_pack *packs = NULL;
+	struct opbuf buf;
+	uint32_t npack = 0;
+	uint32_t nobj;
+	uint32_t i;
+	int rc;
+
+	if (payload == NULL || length < sizeof *route)
+		goto skip;
+	route = (const struct proto_msg_route *)payload;
+	nobj = route->nobj;
+	if (proto_msg_viewport_ok(payload, length, nobj, &npack, &packs) != 0)
+		goto skip;
+	if (route->win.world_gen == 0 && sent_world != NULL && *sent_world != 0)
+		return 0;
+	if (nobj != 0) {
+		objs = (const struct proto_map_object *)(payload + sizeof *route);
+		names = (const struct proto_msg_name *)(objs + nobj);
+	}
+	memset(&buf, 0, sizeof buf);
+	for (i = 0; i < PROTO_VIEW6_CELLS; i++) {
+		rc = fit_cell(fd, &route->win, route->generation, route->sim_tick, &buf,
+			      &route->cells[i]);
+		if (rc != 0)
+			goto fail;
+	}
+	for (i = 0; i < nobj; i++) {
+		rc = fit_object(fd, &route->win, route->generation, route->sim_tick, &buf, &objs[i],
+				&names[i]);
+		if (rc != 0)
+			goto fail;
+	}
+	for (i = 0; i < npack; i++) {
+		const struct proto_msg_pack *pack = &packs[i];
+		uint32_t k;
+
+		if (pack->object_id == 0 || pack->count > PROTO_MAP6_CARGO_CAP)
+			continue;
+		if (pack->count == 0) {
+			rc = fit_cargo(fd, &route->win, route->generation, route->sim_tick, &buf,
+				       pack->object_id, 0, 0, 0);
+			if (rc != 0)
+				goto fail;
+			continue;
+		}
+		for (k = 0; k < pack->count; k++) {
+			rc = fit_cargo(fd, &route->win, route->generation, route->sim_tick, &buf,
+				       pack->object_id, pack->item_id[k], pack->item_kind[k],
+				       pack->item_qty[k]);
+			if (rc != 0)
+				goto fail;
 		}
 	}
-	belief_frames_free(frames, count);
+	rc = flush_ops(fd, &route->win, route->generation, route->sim_tick, &buf);
+	if (rc != 0)
+		goto fail;
 	return 0;
+skip:
+	note("team map was not sent\n");
+	return 0;
+fail:
+	if (rc == -1)
+		return -1;
+	note("team map was not sent\n");
+	return 0;
+}
+
+/* Live after the first observation. The callback sees inbox bytes.
+ * Encode failure keeps the socket. A write failure drops it.
+ */
+static int push_team_window(void *ctx, const unsigned char *payload, uint32_t length)
+{
+	struct team_push *push = ctx;
+
+	if (push == NULL || !push->live)
+		return 0;
+	return send_team_viewport(push->fd, payload, length, push->sent_world);
 }
 
 static int host_known(const struct in_addr *addr)
@@ -6777,10 +6881,11 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 	int slot = -1;
 	int entered = 0;
 	uint64_t sent_gen = 0;
+	uint64_t sent_world = 0;
 	int have_base = 0;
+	int grid_sent = 0;
 	int *view_base = NULL;
 	uint32_t seq = 0;
-	struct belief_map *belief = NULL;
 	struct team_push share;
 	char peer[46];
 	const char *ip;
@@ -6856,12 +6961,11 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 		handshake_release(ticket);
 		*held = 0;
 	}
-	belief = open_belief(&result);
 	memset(&share, 0, sizeof share);
 	share.fd = fd;
-	share.belief = belief;
+	share.sent_world = &sent_world;
 	bus_bind((uint32_t)slot, result.login_type, result.login_id, result.team_id,
-		 belief != NULL);
+		 result.team_map);
 	if (scaffold_base != NULL) {
 		if (!result.agent) {
 			struct proto_enter annex;
@@ -6895,56 +6999,35 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 			goto out;
 		}
 		if (result.agent) {
-			char caste_name[65];
-
-			caste_name[0] = '\0';
-			if (read_registration(fd, slot, result.account_id,
-					      caste_name, sizeof caste_name) != 0) {
+			if (read_registration(fd, slot, result.account_id, NULL, 0) != 0) {
 				note_refused(fd, "caste", result.account_id);
 				disc_cause = "caste";
 				note_disc(slot, COMM_DISC_ERROR);
 				goto out;
 			}
-			bind_agent_belief(belief, slot, &result, caste_name);
 		}
-		if ((belief != NULL || result.team_len != 0) &&
-		    send_account(fd, &result, belief != NULL) != 0) {
+		if (send_account(fd, &result) != 0) {
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
-		if (send_observation(fd, slot, result.account_id, &sent_gen, view_base, belief) != 0) {
+		if (send_observation(fd, slot, result.account_id, &sent_gen, view_base,
+				     result.team_map, &sent_world, &grid_sent) != 0) {
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
-		/* Neither session has a login image. Teammate windows
-		 * follow the first observation.
+		/* Teammate windows follow the first observation.
 		 */
-		if (belief != NULL)
+		if (result.team_map)
 			share.live = 1;
 		for (;;) {
 			struct pollfd pfd;
 			int pr;
 			int taken;
 
-			if (belief != NULL) {
-				uint8_t live_before[PROTO_SCAFFOLD_LEAVES];
-				uint8_t live_after[PROTO_SCAFFOLD_LEAVES];
-				int changed;
-
-				copy_live(belief, live_before);
-				changed = bus_apply((uint32_t)slot, belief, push_team_window, &share);
-				copy_live(belief, live_after);
-				if (changed < 0) {
-					note_disc(slot, COMM_DISC_ERROR);
-					break;
-				}
-				if (memcmp(live_before, live_after, sizeof live_before) != 0 &&
-				    send_leaf_grid(fd, belief) != 0) {
-					note_disc(slot, COMM_DISC_ERROR);
-					break;
-				}
-				if (changed > 0)
-					(void)belief_flush(belief);
+			if (result.team_map &&
+			    bus_apply((uint32_t)slot, push_team_window, &share) != 0) {
+				note_disc(slot, COMM_DISC_ERROR);
+				break;
 			}
 			if (flush_chat(fd, (uint32_t)slot) != 0 ||
 			    flush_envelopes(fd, (uint32_t)slot) != 0) {
@@ -6962,7 +7045,7 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 				break;
 			}
 			if (watch_generation(fd, slot, result.account_id, &sent_gen, view_base,
-					     belief) != 0) {
+					     result.team_map, &sent_world, &grid_sent) != 0) {
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
 			}
@@ -6974,8 +7057,7 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 			}
 			if ((pfd.revents & (POLLIN | POLLHUP)) == 0)
 				continue;
-			taken = take_command(fd, (uint32_t)slot, result.account_id, &seq, belief,
-					     &share.live);
+			taken = take_command(fd, (uint32_t)slot, result.account_id, &seq);
 			if (taken == TAKE_CLOSED)
 				break;
 			if (taken == TAKE_HEARTBEAT) {
@@ -7000,7 +7082,7 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 				continue;
 			if (wait_applied((uint32_t)slot, &seq) != 0 ||
 			    send_observation(fd, slot, result.account_id, &sent_gen, view_base,
-					     belief) != 0) {
+					     result.team_map, &sent_world, &grid_sent) != 0) {
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
 			}
@@ -7012,28 +7094,23 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 			goto out;
 		}
 		if (result.agent) {
-			char caste_name[65];
-
-			caste_name[0] = '\0';
-			if (read_registration(fd, slot, result.account_id,
-					      caste_name, sizeof caste_name) != 0) {
+			if (read_registration(fd, slot, result.account_id, NULL, 0) != 0) {
 				note_refused(fd, "caste", result.account_id);
 				disc_cause = "caste";
 				note_disc(slot, COMM_DISC_ERROR);
 				goto out;
 			}
-			bind_agent_belief(belief, slot, &result, caste_name);
 		}
-		if ((belief != NULL || result.team_len != 0) &&
-		    send_account(fd, &result, belief != NULL) != 0) {
+		if (send_account(fd, &result) != 0) {
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
-		if (send_observation(fd, slot, 0, NULL, NULL, belief) != 0) {
+		if (send_observation(fd, slot, 0, NULL, NULL, result.team_map, &sent_world,
+				     &grid_sent) != 0) {
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
-		if (belief != NULL)
+		if (result.team_map)
 			share.live = 1;
 		while ((rd = read_full(fd, &sink, 1)) == 0)
 			continue;
@@ -7041,11 +7118,6 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 			note_disc(slot, COMM_DISC_ERROR);
 	}
 out:
-	if (belief != NULL) {
-		(void)belief_flush(belief);
-		belief_free(belief);
-		belief = NULL;
-	}
 	if (entered) {
 		if (post_action((uint32_t)slot, (uint16_t)PROTO_ACTION_LEAVE,
 				result.account_id, 0, NULL, &seq) != 0 ||
@@ -7190,23 +7262,18 @@ static int read_agent_control(const char *path)
 
 /* 0 when ruleset_name is readable. A missing key, a missing file,
  * a second line, an empty value, or a value that does not fit is
- * refused. flush and root_store_location are recorded when present.
- * A second line of either is refused. A missing flush or store is
- * not. The value on is the only flush that writes. simulation_trace
- * and pause are left unread. The parent sets this process's working
- * directory to the game comm directory. The name is checked
- * against the exports by the caller.
+ * refused. flush, root_store_location, simulation_trace, and pause
+ * are left unread. A repeated line of an unread key is not an
+ * error. The parent sets this process's working directory to the
+ * game directory. The name is checked against the exports by the
+ * caller.
  */
 static int read_ruleset_name(const char *path, char *chosen, size_t chosen_cap)
 {
 	FILE *fp;
 	char line[1024];
 	int name_found = 0;
-	int flush_found = 0;
-	int store_found = 0;
 
-	belief_flush_on = 0;
-	belief_store[0] = '\0';
 	if (chosen_cap < 2)
 		return -1;
 	chosen[0] = '\0';
@@ -7234,38 +7301,6 @@ static int read_ruleset_name(const char *path, char *chosen, size_t chosen_cap)
 		*eq = '\0';
 		value = eq + 1;
 		value[strcspn(value, "\r\n")] = '\0';
-		if (strcmp(p, "flush") == 0) {
-			if (flush_found) {
-				note("bad flush in %s\n", path);
-				fclose(fp);
-				return -1;
-			}
-			flush_found = 1;
-			if (strcmp(value, "on") == 0)
-				belief_flush_on = 1;
-			continue;
-		}
-		if (strcmp(p, "root_store_location") == 0) {
-			const char *base;
-			const char *slash;
-
-			if (store_found) {
-				note("bad root_store_location in %s\n", path);
-				fclose(fp);
-				return -1;
-			}
-			store_found = 1;
-			slash = strrchr(value, '/');
-			base = slash == NULL ? value : slash + 1;
-			n = strlen(base);
-			if (n == 0 || n >= sizeof belief_store || strchr(base, '/') != NULL) {
-				note("bad root_store_location in %s\n", path);
-				fclose(fp);
-				return -1;
-			}
-			memcpy(belief_store, base, n + 1);
-			continue;
-		}
 		if (strcmp(p, "ruleset_name") != 0)
 			continue;
 		if (name_found) {
@@ -7926,7 +7961,6 @@ int main(void)
 	struct proto_frame frame;
 	struct proto_view_rejection rej;
 	int sv[2];
-	int live = 0;
 	uint32_t seq = 0;
 	int rc;
 
@@ -7958,13 +7992,13 @@ int main(void)
 	conns[0].admitted[0].actor_id = unit;
 	claim_expect(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
 	claim_expect(peer_send(sv[1], (uint16_t)PROTO_ACTION_W, unit, 0, 0) == 0, "send step");
-	rc = take_command(sv[0], 0, account, &seq, NULL, &live);
+	rc = take_command(sv[0], 0, account, &seq);
 	claim_expect(rc == TAKE_QUEUED, "step queued");
 	claim_expect(claim_qlen() == 2, "step takes a slot");
 	claim_expect(claim_qslot(1)->action_id == (uint16_t)PROTO_ACTION_W, "step action");
 	claim_expect(peer_send(sv[1], (uint16_t)PROTO_ACTION_CLAIM, unit, 99, 99) == 0,
 		     "send claim");
-	rc = take_command(sv[0], 0, account, &seq, NULL, &live);
+	rc = take_command(sv[0], 0, account, &seq);
 	claim_expect(rc == TAKE_REFUSED, "peer claim refused");
 	claim_expect(claim_qlen() == 2, "peer claim queues nothing");
 	slot = claim_qslot(0);
