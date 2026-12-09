@@ -286,6 +286,11 @@ struct job_result {
 
 static const char *game_database;
 static uint64_t catalog_id;
+/* One directory component from root_store_location. The leaf grid
+ * trailer is these bytes. Empty until startup accepts the key.
+ */
+static char root_store_location[PROTO_TEAM_NAME_MAX + 1u];
+static uint8_t root_store_len;
 static const struct sim_ruleset *ruleset;
 static void *scaffold_base;
 static size_t scaffold_bytes;
@@ -2206,23 +2211,36 @@ static int send_view(int fd, uint16_t type, const void *payload, uint32_t nbytes
 	return write_full(fd, payload, nbytes);
 }
 
-/* Scaffold geometry, once per session. live[] stays zero. */
+/* Scaffold geometry and the store name, once a frame is written.
+ * 0 the frame was written. 1 nothing was written. -1 the session
+ * fails. A missing name fails the session. A missing scaffold, or a
+ * leaf_count that does not fit, writes nothing and does not count.
+ */
 static int send_leaf_grid(int fd, uint64_t world_gen)
 {
 	struct proto_view_leaf_grid grid;
+	uint8_t raw[sizeof grid + 1u + PROTO_TEAM_NAME_MAX];
 	const struct proto_scaffold_mem_hdr *hdr;
+	uint32_t nbytes;
 
+	if (root_store_len == 0 ||
+	    !proto_store_name_ok((const uint8_t *)root_store_location, root_store_len))
+		return -1;
 	memset(&grid, 0, sizeof grid);
 	if (scaffold_base == NULL ||
 	    scaffold_hdr(scaffold_base, scaffold_bytes, &hdr) != 0)
-		return 0;
+		return 1;
 	if (hdr->leaf_count > 65535u)
-		return 0;
+		return 1;
 	grid.leaves_wide = hdr->leaves_wide;
 	grid.side = hdr->side;
 	grid.leaf_count = (uint16_t)hdr->leaf_count;
 	grid.world_gen = world_gen;
-	return send_view(fd, (uint16_t)PROTO_VIEW_LEAF_GRID, &grid, (uint32_t)sizeof grid);
+	memcpy(raw, &grid, sizeof grid);
+	raw[sizeof grid] = root_store_len;
+	memcpy(raw + sizeof grid + 1u, root_store_location, root_store_len);
+	nbytes = (uint32_t)sizeof grid + 1u + root_store_len;
+	return send_view(fd, (uint16_t)PROTO_VIEW_LEAF_GRID, raw, nbytes);
 }
 
 /* An object at a canonical world cell is emitted at the window slot,
@@ -4102,11 +4120,14 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 				continue;
 			if (win.world_gen != 0) {
 				if (grid_sent != NULL && !*grid_sent) {
-					if (send_leaf_grid(fd, win.world_gen) != 0) {
+					int sent = send_leaf_grid(fd, win.world_gen);
+
+					if (sent < 0) {
 						free(pack);
 						goto out;
 					}
-					*grid_sent = 1;
+					if (sent == 0)
+						*grid_sent = 1;
 				}
 				if (sent_world != NULL)
 					*sent_world = win.world_gen;
@@ -7262,11 +7283,11 @@ static int read_agent_control(const char *path)
 
 /* 0 when ruleset_name is readable. A missing key, a missing file,
  * a second line, an empty value, or a value that does not fit is
- * refused. flush, root_store_location, simulation_trace, and pause
- * are left unread. A repeated line of an unread key is not an
- * error. The parent sets this process's working directory to the
- * game directory. The name is checked against the exports by the
- * caller.
+ * refused. flush, simulation_trace, and pause are left unread. A
+ * repeated line of an unread key is not an error.
+ * root_store_location is read by read_root_store. The parent sets
+ * this process's working directory to the game directory. The
+ * ruleset name is checked against the exports by the caller.
  */
 static int read_ruleset_name(const char *path, char *chosen, size_t chosen_cap)
 {
@@ -7325,6 +7346,75 @@ static int read_ruleset_name(const char *path, char *chosen, size_t chosen_cap)
 	fclose(fp);
 	if (!name_found) {
 		note("bad ruleset_name in %s\n", path);
+		return -1;
+	}
+	return 0;
+}
+
+/* 0 when root_store_location is one directory component, 1..64
+ * bytes. A missing key, a second line, an empty value, a longer
+ * value, or a value proto_store_name_ok rejects fails startup the
+ * same way a bad ruleset_name does. The store directory is not
+ * opened. flush stays unread.
+ */
+static int read_root_store(const char *path)
+{
+	FILE *fp;
+	char line[1024];
+	int found = 0;
+
+	root_store_location[0] = '\0';
+	root_store_len = 0;
+	fp = fopen(path, "r");
+	if (fp == NULL) {
+		if (errno == ENOENT)
+			note("bad root_store_location in %s\n", path);
+		else
+			note("cannot read %s: %s\n", path, strerror(errno));
+		return -1;
+	}
+	while (fgets(line, sizeof line, fp) != NULL) {
+		char *p = line;
+		char *eq;
+		char *value;
+		size_t n;
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (*p == '\0' || *p == '#' || *p == '\n')
+			continue;
+		eq = strchr(p, '=');
+		if (eq == NULL)
+			continue;
+		*eq = '\0';
+		value = eq + 1;
+		value[strcspn(value, "\r\n")] = '\0';
+		if (strcmp(p, "root_store_location") != 0)
+			continue;
+		if (found) {
+			note("bad root_store_location in %s\n", path);
+			fclose(fp);
+			return -1;
+		}
+		n = strlen(value);
+		if (n == 0 || n > PROTO_TEAM_NAME_MAX ||
+		    !proto_store_name_ok((const uint8_t *)value, (uint8_t)n)) {
+			note("bad root_store_location in %s\n", path);
+			fclose(fp);
+			return -1;
+		}
+		memcpy(root_store_location, value, n + 1);
+		root_store_len = (uint8_t)n;
+		found = 1;
+	}
+	if (ferror(fp)) {
+		note("cannot read %s: %s\n", path, strerror(errno));
+		fclose(fp);
+		return -1;
+	}
+	fclose(fp);
+	if (!found) {
+		note("bad root_store_location in %s\n", path);
 		return -1;
 	}
 	return 0;
@@ -7420,6 +7510,8 @@ int main(int argc, char **argv)
 	set_log_game(config_path);
 	note_build();
 	if (read_ruleset_name(config_path, chosen, sizeof chosen) != 0)
+		return 1;
+	if (read_root_store(config_path) != 0)
 		return 1;
 	if (read_agent_control(config_path) != 0)
 		return 1;

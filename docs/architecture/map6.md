@@ -6,7 +6,7 @@ Extract centered 9×9 (actor at local (4,4) of the window). The session thread s
 
 ## Team map channel (built)
 
-This process does not keep a map. It does not allocate a square, merge a window, or write a file. `flush` and `root_store_location` in the game config are unread. A repeated line of either is not a startup error. Simulation still owns both keys. The working directory is the game directory. This process does not create `<game>/comm`.
+This process does not keep a map. It does not allocate a square, merge a window, or write a file. It reads `root_store_location` from the game config and does not open that directory. A missing key, a second line, an empty value, a value longer than 64, or a value that is not one directory component fails startup. `flush`, `simulation_trace`, and `pause` stay unread. A repeated line of an unread key is not a startup error. Simulation still owns `flush`. The working directory is the game directory. This process does not create `<game>/comm`.
 
 The flag is `team_map` on `player_profile` or `agent_profile`, read with the display name at login. A missing row, SQL NULL, or any value other than 1 is clear. Clear sends the centered 9×9 and does not publish or receive viewports. Set, and the login has a team, publishes each stitched window and accepts teammates' windows. Set with no team still does not publish. Chat, desire, and inspect use the bus either way.
 
@@ -14,7 +14,7 @@ The flag is `team_map` on `player_profile` or `agent_profile`, read with the dis
 
 An actor that is not in a published leaf is left out of that observation. The window is not centered on world (0, 0). A player observation with no located actor sends no bundle. A caste with no located actor still sends an empty bundle. The next scaffold fingerprint sends the real window. The snapshot cells are the stitch. A missed scaffold copy reports `world_gen` 0. The session remembers the last non-zero generation it sent. After that, a generation-0 window is not sent and not published.
 
-`PROTO_VIEW_LEAF_GRID` is sent once per session, on the first observation whose `world_gen` is non-zero. `leaves_wide`, `side`, and `leaf_count` come from the scaffold header. `world_gen` is that window's generation. `live[]` is zero.
+`PROTO_VIEW_LEAF_GRID` is sent once per session, on the first observation whose `world_gen` is non-zero, once a frame is actually written. A call that writes nothing does not count, and a later observation tries again. `leaves_wide`, `side`, and `leaf_count` come from the scaffold header. `world_gen` is that window's generation. `reserved` is zero. The 16-byte struct is followed by the `root_store_location` name: one length byte, then that many bytes. A missing store name fails the session instead of sending the frame.
 
 The team-membership SELECT runs at login for both flag values and reads `team.name` with the id.
 
@@ -42,4 +42,4 @@ A login may belong to at most one team.
 
 ## Persistence
 
-This process does not write a map. The message process performs no map I/O. Simulation still owns `flush` and `root_store_location`.
+This process does not write a map. The message process performs no map I/O. Simulation still owns `flush`. This process reads `root_store_location` and puts that name on `LEAF_GRID`.
