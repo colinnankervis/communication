@@ -23,8 +23,11 @@ queue slab on fd 9. `--scaffold-fd` is the scaffold memfd on fd 16.
 The listener is fd 6. `--map-fd` is not a flag. `--supervisor-fd`
 is the unix socket back to the master, fd 3.
 `--config` is the game config. This daemon reads `ruleset_name`
-from it. `flush` and `root_store_location` are left unread, and a
-repeated line of either is not an error. The parent sets this
+and `root_store_location` from it. A missing key, a second line,
+an empty value, a value longer than 64, or a value that is
+not one directory component fails startup. `flush`, `simulation_trace`, and `pause` are left
+unread, and a repeated line of an unread key is not an error.
+The parent sets this
 process's working directory to the game directory before it runs.
 It does not create `<game>/comm`.
 `/etc/gamed/communication.cnf`
