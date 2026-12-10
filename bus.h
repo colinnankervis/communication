@@ -30,8 +30,10 @@ void bus_bind(uint32_t slot, uint32_t login_type, uint64_t login_id,
 void bus_unbind(uint32_t slot);
 
 /* After a stitched window is sent. Other sessions of this login are
- * queued here. Other team members are posted to the ring. A full
- * ring drops the copy. Returns 0.
+ * queued here. Other team members are posted to the ring. One
+ * pending window is kept per publisher. A newer copy replaces it.
+ * A full out queue or a publisher past the inbox cap drops the
+ * copy and counts it. Returns 0.
  */
 int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 		const struct proto_map6_cell *cells,
@@ -48,6 +50,11 @@ int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 int bus_apply(uint32_t slot,
 	      int (*on_viewport)(void *ctx, const unsigned char *payload, uint32_t length),
 	      void *ctx);
+
+/* Windows dropped because the out queue or a session inbox could
+ * not take another publisher. The count does not go backward.
+ */
+uint64_t bus_viewport_drops(void);
 
 /* Post a client chat record unchanged. team_id is this session's
  * team and may be 0. A full ring drops the copy. Returns 0.

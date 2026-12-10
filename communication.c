@@ -235,6 +235,9 @@ struct conn_slot {
 		 */
 		int have_leaf;
 		uint32_t leaf;
+		/* Last team window posted for this body. */
+		int have_pub;
+		uint64_t pub_sig;
 	} admitted[PROTO_ACTOR_CAP];
 	/* Player socket. One viewport, centered on that account. */
 	int have_origin;
@@ -245,6 +248,9 @@ struct conn_slot {
 	 * generation that would not move it forward is raised.
 	 */
 	uint64_t view_generation;
+	/* Last team window posted for a player body. */
+	int have_pub;
+	uint64_t pub_sig;
 	/* Profile display name, or the username when that name is empty. */
 	char display_name[PROTO_USERNAME_MAX + 1u];
 };
@@ -455,6 +461,27 @@ static void note(const char *fmt, ...)
 	va_start(ap, fmt);
 	emit_line(stderr, fmt, ap);
 	va_end(ap);
+}
+
+static atomic_uint_fast64_t team_drops_noted;
+
+/* One line when a team window was dropped. The number is the
+ * running total, so a quiet log means nothing was discarded.
+ */
+static void note_team_drops(void)
+{
+	uint64_t now;
+	uint64_t prev;
+
+	now = bus_viewport_drops();
+	prev = atomic_load_explicit(&team_drops_noted, memory_order_relaxed);
+	if (now == prev)
+		return;
+	if (!atomic_compare_exchange_strong_explicit(&team_drops_noted, &prev, now,
+						      memory_order_relaxed,
+						      memory_order_relaxed))
+		return;
+	note("team windows dropped %llu\n", (unsigned long long)now);
 }
 
 static void usage(void)
@@ -2491,6 +2518,8 @@ static int emit_roster(int fd, int slot, const struct proto_map_object *objects,
 				if (prev != obj->actor_id) {
 					bus_clear_actor((uint32_t)slot, prev);
 					session_lock_forget((uint32_t)slot, prev);
+					c->admitted[i].have_pub = 0;
+					c->admitted[i].pub_sig = 0;
 				}
 				bus_note_actor((uint32_t)slot, obj->actor_id);
 				session_lock_note((uint32_t)slot, obj->actor_id);
@@ -2519,6 +2548,8 @@ static int emit_roster(int fd, int slot, const struct proto_map_object *objects,
 		c->admitted[free_i].origin_gen = 0;
 		c->admitted[free_i].have_leaf = 0;
 		c->admitted[free_i].leaf = 0;
+		c->admitted[free_i].have_pub = 0;
+		c->admitted[free_i].pub_sig = 0;
 		if (object_leaf != NULL) {
 			c->admitted[free_i].have_leaf = 1;
 			c->admitted[free_i].leaf = object_leaf[o];
@@ -2560,6 +2591,8 @@ static int emit_roster(int fd, int slot, const struct proto_map_object *objects,
 		c->admitted[i].origin_gen = 0;
 		c->admitted[i].have_leaf = 0;
 		c->admitted[i].leaf = 0;
+		c->admitted[i].have_pub = 0;
+		c->admitted[i].pub_sig = 0;
 	}
 	c->admitted_n = n;
 	return 0;
@@ -3562,6 +3595,8 @@ static int send_window_names(struct bytebuf *out, const struct proto_map6_pub *p
  * The snapshot generation is not the leaf counter. A client drops a
  * snapshot whose generation does not move forward, and each leaf
  * counts on its own.
+ * Leaf images stay on this session. A leaf is copied again when its
+ * sequence changes or the cached image is not the full leaf.
  */
 static uint64_t wire_generation(int slot, uint64_t leaf_gen)
 {
@@ -3933,10 +3968,354 @@ done:
 	return rc;
 }
 
+/* Session-thread copies. Not inside conn_slot: release_slot frees
+ * them before the seat can be claimed again.
+ */
+struct kept_leaf {
+	uint32_t sequence;
+	int full;
+	int32_t ox;
+	int32_t oy;
+	unsigned char *image;
+	size_t n;
+};
+
+static struct kept_leaf leaf_keep[PROTO_CONTROL_REGION_SESSION_CAP][PROTO_SCAFFOLD_LEAVES];
+
+static void leaf_keep_clear(int slot)
+{
+	uint32_t i;
+
+	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return;
+	for (i = 0; i < PROTO_SCAFFOLD_LEAVES; i++) {
+		free(leaf_keep[slot][i].image);
+		memset(&leaf_keep[slot][i], 0, sizeof leaf_keep[slot][i]);
+	}
+}
+
+/* held[] points at the cache. The caller does not free those images.
+ * 0 the present leaves are listed. -1 the seat or the scaffold is
+ * unusable.
+ */
+static int leaf_hold(int slot, struct held_leaf *held, uint32_t *nheld, uint32_t *failed_mask)
+{
+	const struct proto_scaffold_mem_hdr *hdr;
+	uint32_t i;
+
+	if (nheld == NULL || held == NULL)
+		return -1;
+	*nheld = 0;
+	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return -1;
+	if (scaffold_base == NULL || scaffold_hdr(scaffold_base, scaffold_bytes, &hdr) != 0)
+		return -1;
+	for (i = 0; i < hdr->leaf_count && i < PROTO_SCAFFOLD_LEAVES; i++) {
+		struct kept_leaf *k = &leaf_keep[slot][i];
+		uint32_t sequence = 0;
+		uint32_t present = 0;
+		unsigned char *image = NULL;
+		size_t n = 0;
+		int32_t ox = 0;
+		int32_t oy = 0;
+		int full = 1;
+
+		if (scaffold_leaf_meta(scaffold_base, scaffold_bytes, i, &sequence, &present,
+				       NULL) != 0)
+			continue;
+		if (present != 1u) {
+			free(k->image);
+			memset(k, 0, sizeof *k);
+			continue;
+		}
+		if (k->image != NULL && k->full && k->sequence == sequence) {
+			held[*nheld].index = i;
+			held[*nheld].full = 1;
+			held[*nheld].image = k->image;
+			held[*nheld].n = k->n;
+			held[*nheld].ox = k->ox;
+			held[*nheld].oy = k->oy;
+			(*nheld)++;
+			continue;
+		}
+		if (scaffold_copy_leaf(scaffold_base, scaffold_bytes, i, 1, &image, &n) != 0) {
+			full = 0;
+			if (scaffold_copy_leaf(scaffold_base, scaffold_bytes, i, 0, &image, &n) !=
+			    0) {
+				free(k->image);
+				memset(k, 0, sizeof *k);
+				if (failed_mask != NULL && i < 32u)
+					*failed_mask |= 1u << i;
+				continue;
+			}
+		}
+		if (scaffold_leaf_origin(scaffold_base, scaffold_bytes, i, &ox, &oy) != 0) {
+			free(image);
+			free(k->image);
+			memset(k, 0, sizeof *k);
+			if (failed_mask != NULL && i < 32u)
+				*failed_mask |= 1u << i;
+			continue;
+		}
+		free(k->image);
+		k->sequence = sequence;
+		k->full = full;
+		k->ox = ox;
+		k->oy = oy;
+		k->image = image;
+		k->n = n;
+		held[*nheld].index = i;
+		held[*nheld].full = full;
+		held[*nheld].image = image;
+		held[*nheld].n = n;
+		held[*nheld].ox = ox;
+		held[*nheld].oy = oy;
+		(*nheld)++;
+	}
+	for (; i < PROTO_SCAFFOLD_LEAVES; i++) {
+		free(leaf_keep[slot][i].image);
+		memset(&leaf_keep[slot][i], 0, sizeof leaf_keep[slot][i]);
+	}
+	return 0;
+}
+
+/* Same cell read as scaffold_stitch. The wire x,y stay unwrapped. */
+static const struct proto_map6_cell *sample_kept(const unsigned char *image, size_t n, int32_t lx,
+						 int32_t ly, uint32_t side)
+{
+	const struct proto_map6_chunk *chunk;
+	const struct proto_map6_cell *src;
+	size_t cells_n;
+	uint32_t i;
+
+	if (image == NULL || n < sizeof *chunk || lx < 0 || ly < 0 || (uint32_t)lx >= side ||
+	    (uint32_t)ly >= side)
+		return NULL;
+	chunk = (const struct proto_map6_chunk *)image;
+	if (chunk->magic != PROTO_MAP6_MAGIC || chunk->version != (uint16_t)PROTO_MAP6_VERSION ||
+	    chunk->cell_count == 0 || chunk->cell_count > PROTO_MAP6_CELL_CAP)
+		return NULL;
+	cells_n = sizeof *chunk + (size_t)chunk->cell_count * sizeof(struct proto_map6_cell);
+	if (cells_n > n)
+		return NULL;
+	src = (const struct proto_map6_cell *)(chunk + 1);
+	if (chunk->cell_count == side * side) {
+		const struct proto_map6_cell *c = &src[(uint32_t)ly * side + (uint32_t)lx];
+
+		if (c->x == lx && c->y == ly)
+			return c;
+	}
+	for (i = 0; i < chunk->cell_count; i++) {
+		if (src[i].x == lx && src[i].y == ly)
+			return &src[i];
+	}
+	return NULL;
+}
+
+static const struct held_leaf *kept_at(const struct held_leaf *held, uint32_t nheld, uint32_t index)
+{
+	uint32_t i;
+
+	for (i = 0; i < nheld; i++) {
+		if (held[i].index == index && held[i].image != NULL)
+			return &held[i];
+	}
+	return NULL;
+}
+
+static int stitch_from_held(const struct held_leaf *held, uint32_t nheld, int32_t cx, int32_t cy,
+			    struct proto_view6_window *win, struct proto_map6_cell *cells)
+{
+	const struct proto_scaffold_mem_hdr *hdr;
+	int ly;
+	int lx;
+
+	if (win == NULL || cells == NULL ||
+	    scaffold_hdr(scaffold_base, scaffold_bytes, &hdr) != 0)
+		return -1;
+	if (nheld != 0 && held == NULL)
+		return -1;
+	memset(win, 0, sizeof *win);
+	win->origin_x = cx - (int32_t)PROTO_VIEW6_CENTER;
+	win->origin_y = cy - (int32_t)PROTO_VIEW6_CENTER;
+	win->world_gen = scaffold_world_gen(scaffold_base, scaffold_bytes);
+	for (ly = 0; ly < (int)PROTO_VIEW6_SIDE; ly++) {
+		for (lx = 0; lx < (int)PROTO_VIEW6_SIDE; lx++) {
+			struct proto_map6_cell *out =
+				&cells[(uint32_t)ly * PROTO_VIEW6_SIDE + (uint32_t)lx];
+			int32_t wx = win->origin_x + lx;
+			int32_t wy = win->origin_y + ly;
+			int32_t world = (int32_t)hdr->side * (int32_t)hdr->leaves_wide;
+			int32_t sx = wrap_coord(wx, world);
+			int32_t sy = wrap_coord(wy, world);
+			uint32_t index = 0;
+			int32_t local_x = 0;
+			int32_t local_y = 0;
+			const struct held_leaf *leaf;
+			const struct proto_map6_cell *found;
+
+			memset(out, 0, sizeof *out);
+			out->x = wx;
+			out->y = wy;
+			if (scaffold_world_leaf(scaffold_base, scaffold_bytes, sx, sy, &index,
+						&local_x, &local_y) != 0)
+				continue;
+			leaf = kept_at(held, nheld, index);
+			if (leaf == NULL)
+				continue;
+			found = sample_kept(leaf->image, leaf->n, local_x, local_y, hdr->side);
+			if (found == NULL)
+				continue;
+			out->terrain_id = found->terrain_id;
+			out->flags = found->flags;
+			out->watermark = found->watermark;
+			out->x = wx;
+			out->y = wy;
+		}
+	}
+	return 0;
+}
+
+static uint64_t fnv_byte(uint64_t h, unsigned char b)
+{
+	h ^= b;
+	h *= 0x100000001b3ull;
+	return h;
+}
+
+static uint64_t fnv_bytes(uint64_t h, const void *p, size_t n)
+{
+	const unsigned char *b = p;
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		h = fnv_byte(h, b[i]);
+	return h;
+}
+
+static uint64_t fnv_u32(uint64_t h, uint32_t v)
+{
+	h = fnv_byte(h, (unsigned char)v);
+	h = fnv_byte(h, (unsigned char)(v >> 8));
+	h = fnv_byte(h, (unsigned char)(v >> 16));
+	return fnv_byte(h, (unsigned char)(v >> 24));
+}
+
+static uint64_t fnv_u64(uint64_t h, uint64_t v)
+{
+	uint32_t i;
+
+	for (i = 0; i < 8u; i++)
+		h = fnv_byte(h, (unsigned char)(v >> (i * 8)));
+	return h;
+}
+
+/* Another admitted body of this caste. Its move is not a change
+ * in this body's window.
+ */
+static int admitted_sibling(int slot, uint64_t self, uint64_t actor_id)
+{
+	uint32_t i;
+
+	if (actor_id == 0 || actor_id == self)
+		return 0;
+	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return 0;
+	for (i = 0; i < PROTO_ACTOR_CAP; i++) {
+		if (conns[slot].admitted[i].actor_id == actor_id)
+			return 1;
+	}
+	return 0;
+}
+
+/* Cells in stitch order, then objects in gather order.
+ * Watermark, generation, sim_tick, health, thirst, and hunger
+ * are left out. skip_siblings drops other admitted bodies.
+ */
+static uint64_t view_sig(int slot, int caste, uint64_t actor, const struct proto_map6_cell *cells,
+			 const struct proto_map_object *objs, const struct proto_map6_pub *pubs,
+			 uint32_t nobj, int skip_siblings)
+{
+	uint64_t h = 0xcbf29ce484222325ull;
+	uint32_t i;
+
+	for (i = 0; i < PROTO_VIEW6_CELLS; i++) {
+		h = fnv_u32(h, (uint32_t)cells[i].x);
+		h = fnv_u32(h, (uint32_t)cells[i].y);
+		h = fnv_u32(h, cells[i].terrain_id);
+		h = fnv_u32(h, cells[i].flags);
+	}
+	for (i = 0; i < nobj; i++) {
+		uint16_t len = 0;
+
+		if (skip_siblings && caste && admitted_sibling(slot, actor, objs[i].actor_id))
+			continue;
+		h = fnv_u64(h, objs[i].object_id);
+		h = fnv_u32(h, (uint32_t)objs[i].x);
+		h = fnv_u32(h, (uint32_t)objs[i].y);
+		h = fnv_u32(h, objs[i].designation_id);
+		h = fnv_u32(h, objs[i].flags);
+		if (pubs != NULL)
+			len = pubs[i].name_len;
+		if (len > PROTO_MAP6_NAME_MAX)
+			len = (uint16_t)PROTO_MAP6_NAME_MAX;
+		h = fnv_u32(h, len);
+		if (len != 0 && pubs != NULL)
+			h = fnv_bytes(h, pubs[i].name, len);
+	}
+	return h;
+}
+
+static int pub_same(int slot, int caste, uint64_t actor, uint64_t sig)
+{
+	uint32_t i;
+
+	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return 0;
+	if (!caste)
+		return conns[slot].have_pub && conns[slot].pub_sig == sig;
+	for (i = 0; i < PROTO_ACTOR_CAP; i++) {
+		if (conns[slot].admitted[i].actor_id != actor)
+			continue;
+		return conns[slot].admitted[i].have_pub && conns[slot].admitted[i].pub_sig == sig;
+	}
+	return 0;
+}
+
+static void pub_store(int slot, int caste, uint64_t actor, uint64_t sig)
+{
+	uint32_t i;
+
+	if (slot < 0 || (uint32_t)slot >= PROTO_CONTROL_REGION_SESSION_CAP)
+		return;
+	if (!caste) {
+		conns[slot].have_pub = 1;
+		conns[slot].pub_sig = sig;
+		return;
+	}
+	for (i = 0; i < PROTO_ACTOR_CAP; i++) {
+		if (conns[slot].admitted[i].actor_id != actor)
+			continue;
+		conns[slot].admitted[i].have_pub = 1;
+		conns[slot].admitted[i].pub_sig = sig;
+		return;
+	}
+}
+
+static int sig_posted(const uint64_t *sigs, uint32_t n, uint64_t sig)
+{
+	uint32_t i;
+
+	for (i = 0; i < n; i++) {
+		if (sigs[i] == sig)
+			return 1;
+	}
+	return 0;
+}
+
 static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_gen, int *have_base,
 			  int team_map, uint64_t *sent_world, int *grid_sent)
 {
-	const struct proto_scaffold_mem_hdr *hdr;
 	struct held_leaf held[PROTO_SCAFFOLD_LEAVES];
 	struct proto_map_object *world = NULL;
 	uint32_t *world_leaf = NULL;
@@ -3953,44 +4332,13 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 	memset(held, 0, sizeof held);
 	if (sent_gen != NULL)
 		*sent_gen = 0;
-	if (scaffold_base == NULL ||
-	    scaffold_hdr(scaffold_base, scaffold_bytes, &hdr) != 0)
+	if (scaffold_base == NULL)
 		return -1;
 	fingerprint = scaffold_fingerprint(scaffold_base, scaffold_bytes);
 	if (sent_gen != NULL)
 		*sent_gen = fingerprint;
-	for (i = 0; i < hdr->leaf_count && nheld < PROTO_SCAFFOLD_LEAVES; i++) {
-		unsigned char *image = NULL;
-		size_t n = 0;
-		int full = 1;
-		uint32_t present = 0;
-
-		if (scaffold_leaf_meta(scaffold_base, scaffold_bytes, i, NULL, &present, NULL) != 0)
-			continue;
-		if (present != 1u)
-			continue;
-		if (scaffold_copy_leaf(scaffold_base, scaffold_bytes, i, 1, &image, &n) != 0) {
-			full = 0;
-			if (scaffold_copy_leaf(scaffold_base, scaffold_bytes, i, 0, &image, &n) != 0) {
-				if (i < 32u)
-					failed_mask |= 1u << i;
-				continue;
-			}
-		}
-		held[nheld].index = i;
-		held[nheld].full = full;
-		held[nheld].image = image;
-		held[nheld].n = n;
-		if (scaffold_leaf_origin(scaffold_base, scaffold_bytes, i, &held[nheld].ox,
-					 &held[nheld].oy) != 0) {
-			free(image);
-			held[nheld].image = NULL;
-			if (i < 32u)
-				failed_mask |= 1u << i;
-			continue;
-		}
-		nheld++;
-	}
+	if (leaf_hold(slot, held, &nheld, &failed_mask) != 0)
+		return -1;
 	world = calloc(PROTO_MAP6_OBJECT_CAP, sizeof *world);
 	world_leaf = calloc(PROTO_MAP6_OBJECT_CAP, sizeof *world_leaf);
 	if (world == NULL || world_leaf == NULL)
@@ -4043,6 +4391,8 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 		uint64_t wire_gen;
 		int32_t world_side = 0;
 		const struct proto_scaffold_mem_hdr *shdr = NULL;
+		uint64_t posted_sig[PROTO_ACTOR_CAP];
+		uint32_t nposted = 0;
 
 		if (scaffold_hdr(scaffold_base, scaffold_bytes, &shdr) == 0)
 			world_side = (int32_t)shdr->side * (int32_t)shdr->leaves_wide;
@@ -4106,8 +4456,7 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 			 */
 			if (held_actor(held, nheld, actors[i], caste, &cx, &cy, &actor_leaf) != 0)
 				continue;
-			if (scaffold_stitch(scaffold_base, scaffold_bytes, cx, cy, &win, cells) !=
-			    0) {
+			if (stitch_from_held(held, nheld, cx, cy, &win, cells) != 0) {
 				free(pack);
 				goto out;
 			}
@@ -4173,10 +4522,22 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 				nmsg = fill_msg_packs(msg_packs, 32, shown, nshown, pack_ptrs,
 						      npack_ptrs);
 			}
-			if (publish_window && team_map && slot >= 0)
-				(void)bus_publish((uint32_t)slot, &win, cells, shown, nshown,
-						  shown_pubs, nshown, generation, sim_tick,
-						  nmsg != 0 ? msg_packs : NULL, nmsg);
+			if (publish_window && team_map && slot >= 0) {
+				uint64_t mine = view_sig(slot, caste, actors[i], cells, shown,
+							 shown_pubs, nshown, 1);
+				uint64_t full = view_sig(slot, 0, 0, cells, shown, shown_pubs, nshown,
+							 0);
+				int same = pub_same(slot, caste, actors[i], mine);
+
+				if (!same && !sig_posted(posted_sig, nposted, full)) {
+					(void)bus_publish((uint32_t)slot, &win, cells, shown, nshown,
+							  shown_pubs, nshown, generation, sim_tick,
+							  nmsg != 0 ? msg_packs : NULL, nmsg);
+					if (nposted < PROTO_ACTOR_CAP)
+						posted_sig[nposted++] = full;
+				}
+				pub_store(slot, caste, actors[i], mine);
+			}
 			memset(&snap, 0, sizeof snap);
 			snap.generation = wire_gen;
 			snap.cell_count = PROTO_VIEW6_CELLS;
@@ -4275,7 +4636,7 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 out:
 	free(world);
 	free(world_leaf);
-	held_free(held, nheld);
+	/* held[] points at the session leaf cache. */
 	return rc;
 }
 
@@ -6057,6 +6418,8 @@ static int claim_slot(int fd, const struct job_result *result)
 		conns[i].origin_y = 0;
 		conns[i].origin_gen = 0;
 		conns[i].view_generation = 0;
+		conns[i].have_pub = 0;
+		conns[i].pub_sig = 0;
 		memset(conns[i].display_name, 0, sizeof conns[i].display_name);
 		if (result->name_len > 0 && result->name_len <= PROTO_USERNAME_MAX)
 			memcpy(conns[i].display_name, result->display_name, result->name_len);
@@ -6079,6 +6442,7 @@ static void release_slot(int slot)
 {
 	if (slot < 0)
 		return;
+	leaf_keep_clear(slot);
 	pthread_mutex_lock(&conn_mu);
 	if ((uint32_t)slot < PROTO_CONTROL_REGION_SESSION_CAP && conns[slot].on) {
 		conns[slot].on = 0;
@@ -6104,6 +6468,8 @@ static void release_slot(int slot)
 		conns[slot].origin_y = 0;
 		conns[slot].origin_gen = 0;
 		conns[slot].view_generation = 0;
+		conns[slot].have_pub = 0;
+		conns[slot].pub_sig = 0;
 		memset(conns[slot].display_name, 0, sizeof conns[slot].display_name);
 	}
 	pthread_mutex_unlock(&conn_mu);
@@ -7045,6 +7411,7 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 			int pr;
 			int taken;
 
+			note_team_drops();
 			if (result.team_map &&
 			    bus_apply((uint32_t)slot, push_team_window, &share) != 0) {
 				note_disc(slot, COMM_DISC_ERROR);

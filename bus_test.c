@@ -669,6 +669,72 @@ int main(void)
 			       "pack team cleared");
 		}
 	}
+	{
+		struct seen kin;
+		uint64_t drops;
+		uint32_t pub_id;
+		int before;
+
+		memset(&kin, 0, sizeof kin);
+		drain_out(outbound.mem);
+		bus_bind(8, 2, 30, 5, 1);
+		bus_bind(9, 2, 30, 5, 1);
+		{
+			uint32_t login_type = 0;
+			uint64_t login_id = 0;
+			uint32_t sub_team = 0;
+
+			expect(pull_subscribe(outbound.mem, &login_type, &login_id, &sub_team) == 1,
+			       "publisher subscribe");
+			expect(login_type == 2u && login_id == 30u && sub_team == 5u,
+			       "publisher team");
+		}
+		cells[40].terrain_id = 3;
+		for (pub_id = 1; pub_id <= 16u; pub_id++) {
+			win.publisher = pub_id;
+			expect(bus_publish(8, &win, cells, &obj, 1, &pub, 1, 40, 41, NULL, 0) == 0,
+			       "sixteen publish");
+		}
+		expect(bus_apply(9, take_view, &kin) == 0, "sixteen apply");
+		expect(kin.calls == 16, "sixteen publishers delivered");
+		win.publisher = 1;
+		cells[40].terrain_id = 50;
+		expect(bus_publish(8, &win, cells, &obj, 1, &pub, 1, 40, 41, NULL, 0) == 0,
+		       "replace first");
+		cells[40].terrain_id = 99;
+		expect(bus_publish(8, &win, cells, &obj, 1, &pub, 1, 40, 41, NULL, 0) == 0,
+		       "replace second");
+		before = kin.calls;
+		expect(bus_apply(9, take_view, &kin) == 0, "replace apply");
+		expect(kin.calls == before + 1 && kin.terrain40 == 99, "newer window replaces");
+		drops = bus_viewport_drops();
+		before = kin.calls;
+		for (pub_id = 1; pub_id <= 129u; pub_id++) {
+			win.publisher = pub_id;
+			cells[40].terrain_id = 3;
+			expect(bus_publish(8, &win, cells, &obj, 1, &pub, 1, 40, 41, NULL, 0) == 0,
+			       "overflow publish");
+		}
+		expect(bus_apply(9, take_view, &kin) == 0, "overflow apply");
+		expect(kin.calls == before + 128, "one hundred twenty-eight publishers kept");
+		expect(bus_viewport_drops() >= drops + 1u, "one hundred twenty-ninth publisher counted");
+		drain_out(outbound.mem);
+		bus_unbind(8);
+		bus_unbind(9);
+		{
+			uint32_t login_type = 0;
+			uint64_t login_id = 0;
+			uint32_t sub_team = 0;
+
+			expect(pull_subscribe(outbound.mem, &login_type, &login_id, &sub_team) == 1,
+			       "publisher unbind");
+			expect(login_type == 2u && login_id == 30u && sub_team == 0u,
+			       "publisher cleared");
+		}
+		drain_out(outbound.mem);
+		win.publisher = 0;
+		cells[40].terrain_id = 3;
+	}
 	bus_unbind(0);
 	{
 		uint32_t login_type = 0;

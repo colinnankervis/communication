@@ -18,7 +18,22 @@
 #include <time.h>
 
 #define BUS_INBOX 8u
-#define BUS_OUT 64u
+/* Posts waiting for the bus thread to copy them onto the ring. */
+#define BUS_OUT 128u
+/* One pending window per publisher. A burst of one caste fits,
+ * and a newer window for that publisher replaces the old one.
+ * A distinct publisher past this cap is dropped and counted.
+ */
+#define BUS_VIEWS 128u
+
+struct bus_view {
+	int used;
+	uint32_t source_type;
+	uint64_t source_id;
+	uint64_t publisher;
+	unsigned char *bytes;
+	uint32_t length;
+};
 
 struct bus_slot {
 	int on;
@@ -26,9 +41,7 @@ struct bus_slot {
 	uint32_t login_type;
 	uint64_t login_id;
 	uint32_t team_id;
-	unsigned char *inbox[BUS_INBOX];
-	uint32_t inbox_len[BUS_INBOX];
-	uint32_t inbox_n;
+	struct bus_view view[BUS_VIEWS];
 	unsigned char *chat[BUS_INBOX];
 	uint32_t chat_len[BUS_INBOX];
 	uint32_t chat_n;
@@ -63,6 +76,7 @@ static atomic_int bus_stop;
 static int bus_on;
 static void *read_ring;
 static void *write_ring;
+static atomic_uint_fast64_t viewport_drops;
 
 /* One row per login. pending means message has not yet been told want. */
 struct sub_note {
@@ -88,8 +102,8 @@ static void slot_clear(struct bus_slot *slot)
 {
 	uint32_t i;
 
-	for (i = 0; i < slot->inbox_n; i++)
-		free(slot->inbox[i]);
+	for (i = 0; i < BUS_VIEWS; i++)
+		free(slot->view[i].bytes);
 	for (i = 0; i < slot->chat_n; i++)
 		free(slot->chat[i]);
 	for (i = 0; i < slot->desire_n; i++)
@@ -101,21 +115,72 @@ static void slot_clear(struct bus_slot *slot)
 	memset(slot, 0, sizeof *slot);
 }
 
-static int enqueue_inbox(struct bus_slot *slot, const unsigned char *payload, uint32_t length)
+static void count_drop(void)
 {
-	unsigned char *copy;
+	atomic_fetch_add_explicit(&viewport_drops, 1, memory_order_relaxed);
+}
 
-	if (slot->inbox_n >= BUS_INBOX)
+/* Caller holds bus_mu. The same publisher keeps one slot. A newer
+ * copy replaces the bytes. A new publisher past BUS_VIEWS is counted.
+ */
+static int enqueue_view(struct bus_slot *slot, const unsigned char *payload, uint32_t length)
+{
+	struct proto_msg_route route;
+	unsigned char *copy;
+	uint32_t i;
+	uint32_t free_at = BUS_VIEWS;
+
+	if (payload == NULL || length < sizeof route) {
+		count_drop();
 		return -1;
+	}
+	memcpy(&route, payload, sizeof route);
+	for (i = 0; i < BUS_VIEWS; i++) {
+		struct bus_view *view = &slot->view[i];
+
+		if (!view->used) {
+			if (free_at == BUS_VIEWS)
+				free_at = i;
+			continue;
+		}
+		if (view->source_type != route.source_type || view->source_id != route.source_id ||
+		    view->publisher != route.win.publisher)
+			continue;
+		copy = malloc(length == 0 ? 1 : length);
+		if (copy == NULL) {
+			count_drop();
+			return -1;
+		}
+		if (length != 0)
+			memcpy(copy, payload, length);
+		free(view->bytes);
+		view->bytes = copy;
+		view->length = length;
+		return 0;
+	}
+	if (free_at == BUS_VIEWS) {
+		count_drop();
+		return -1;
+	}
 	copy = malloc(length == 0 ? 1 : length);
-	if (copy == NULL)
+	if (copy == NULL) {
+		count_drop();
 		return -1;
+	}
 	if (length != 0)
 		memcpy(copy, payload, length);
-	slot->inbox[slot->inbox_n] = copy;
-	slot->inbox_len[slot->inbox_n] = length;
-	slot->inbox_n++;
+	slot->view[free_at].used = 1;
+	slot->view[free_at].source_type = route.source_type;
+	slot->view[free_at].source_id = route.source_id;
+	slot->view[free_at].publisher = route.win.publisher;
+	slot->view[free_at].bytes = copy;
+	slot->view[free_at].length = length;
 	return 0;
+}
+
+uint64_t bus_viewport_drops(void)
+{
+	return atomic_load_explicit(&viewport_drops, memory_order_relaxed);
 }
 
 static int enqueue_chat(struct bus_slot *slot, const unsigned char *payload, uint32_t length)
@@ -270,7 +335,7 @@ static void deliver(const unsigned char *payload, uint32_t length, uint32_t team
 		if (i == route.source_slot && slot->login_type == route.source_type &&
 		    slot->login_id == route.source_id)
 			continue;
-		(void)enqueue_inbox(slot, payload, length);
+		(void)enqueue_view(slot, payload, length);
 	}
 	pthread_mutex_unlock(&bus_mu);
 }
@@ -871,7 +936,7 @@ int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 			continue;
 		if (slots[i].team_id != team_id)
 			continue;
-		(void)enqueue_inbox(&slots[i], packed, length);
+		(void)enqueue_view(&slots[i], packed, length);
 	}
 	if (out_n < BUS_OUT) {
 		uint32_t at = (out_head + out_n) % BUS_OUT;
@@ -883,6 +948,8 @@ int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 		out_n++;
 		packed = NULL;
 		pthread_cond_signal(&bus_cv);
+	} else {
+		count_drop();
 	}
 	pthread_mutex_unlock(&bus_mu);
 	free(packed);
@@ -893,8 +960,8 @@ int bus_apply(uint32_t slot,
 	      int (*on_viewport)(void *ctx, const unsigned char *payload, uint32_t length),
 	      void *ctx)
 {
-	unsigned char *inbox[BUS_INBOX];
-	uint32_t lens[BUS_INBOX];
+	unsigned char *inbox[BUS_VIEWS];
+	uint32_t lens[BUS_VIEWS];
 	uint32_t n = 0;
 	uint32_t i;
 	int bad = 0;
@@ -903,14 +970,16 @@ int bus_apply(uint32_t slot,
 		return 0;
 	pthread_mutex_lock(&bus_mu);
 	if (slots[slot].on && slots[slot].team_map) {
-		n = slots[slot].inbox_n;
-		for (i = 0; i < n; i++) {
-			inbox[i] = slots[slot].inbox[i];
-			lens[i] = slots[slot].inbox_len[i];
-			slots[slot].inbox[i] = NULL;
-			slots[slot].inbox_len[i] = 0;
+		for (i = 0; i < BUS_VIEWS; i++) {
+			if (!slots[slot].view[i].used)
+				continue;
+			inbox[n] = slots[slot].view[i].bytes;
+			lens[n] = slots[slot].view[i].length;
+			slots[slot].view[i].bytes = NULL;
+			slots[slot].view[i].length = 0;
+			slots[slot].view[i].used = 0;
+			n++;
 		}
-		slots[slot].inbox_n = 0;
 	}
 	pthread_mutex_unlock(&bus_mu);
 	for (i = 0; i < n; i++) {
