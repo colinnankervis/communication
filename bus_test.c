@@ -225,17 +225,17 @@ int main(void)
 	if (bus_open(inbound.fd, outbound.fd) != 0)
 		return 1;
 	fill_view(&win, cells, &obj, &pub);
-	bus_bind(0, 1, 2, 1, 1);
-	bus_bind(1, 1, 2, 1, 1);
-	bus_bind(2, 1, 3, 1, 1);
-	bus_bind(3, 1, 4, 1, 0);
+	bus_bind(0, 1, 2, 1);
+	bus_bind(1, 1, 2, 1);
+	bus_bind(2, 1, 3, 1);
+	bus_bind(3, 1, 4, 0);
 	{
 		int seen2 = 0;
 		int seen3 = 0;
 		int seen4 = 0;
 		int i;
 
-		for (i = 0; i < 3; i++) {
+		for (i = 0; i < 2; i++) {
 			uint32_t login_type = 0;
 			uint64_t login_id = 0;
 			uint32_t sub_team = 0;
@@ -249,7 +249,7 @@ int main(void)
 			if (login_type == 1u && login_id == 4u && sub_team == 1u)
 				seen4++;
 		}
-		expect(seen2 == 1 && seen3 == 1 && seen4 == 1, "three logins announced once");
+		expect(seen2 == 1 && seen3 == 1 && seen4 == 0, "two team logins announced");
 	}
 	expect(bus_publish(0, &win, cells, &obj, 1, &pub, 1, 11, 22, NULL, 0) == 0, "publish");
 	memset(&sibling, 0, sizeof sibling);
@@ -375,7 +375,7 @@ int main(void)
 		       "login 3 receives the chat");
 		expect(bus_take_chat(0, got, sizeof got, &got_n) == 0, "speaker has no copy");
 		expect(bus_take_chat(3, got, sizeof got, &got_n) == 0, "other login has no copy");
-		bus_bind(4, 2, 9, 1, 0);
+		bus_bind(4, 2, 9, 1);
 		{
 			uint32_t login_type = 0;
 			uint64_t login_id = 0;
@@ -460,7 +460,7 @@ int main(void)
 		dest.dest_id = 9;
 		memcpy(packed, &dest, sizeof dest);
 		memcpy(packed + sizeof dest, rec, rec_n);
-		bus_bind(4, 2, 9, 0, 0);
+		bus_bind(4, 2, 9, 0);
 		{
 			uint32_t login_type = 0;
 			uint64_t login_id = 0;
@@ -512,7 +512,7 @@ int main(void)
 		dest.dest_id = account;
 		memcpy(packed, &dest, sizeof dest);
 		memcpy(packed + sizeof dest, rec, rec_n);
-		bus_bind(5, 1, account, 0, 0);
+		bus_bind(5, 1, account, 0);
 		{
 			unsigned char junk[PROTO_MSG_SLOT];
 			uint32_t junk_type = 0;
@@ -612,8 +612,8 @@ int main(void)
 		pack.cap = 8;
 		memset(&recv, 0, sizeof recv);
 		drain_out(outbound.mem);
-		bus_bind(6, 1, 20, 3, 1);
-		bus_bind(7, 1, 20, 3, 1);
+		bus_bind(6, 1, 20, 3);
+		bus_bind(7, 1, 20, 3);
 		{
 			uint32_t login_type = 0;
 			uint64_t login_id = 0;
@@ -677,8 +677,8 @@ int main(void)
 
 		memset(&kin, 0, sizeof kin);
 		drain_out(outbound.mem);
-		bus_bind(8, 2, 30, 5, 1);
-		bus_bind(9, 2, 30, 5, 1);
+		bus_bind(8, 2, 30, 5);
+		bus_bind(9, 2, 30, 5);
 		{
 			uint32_t login_type = 0;
 			uint64_t login_id = 0;

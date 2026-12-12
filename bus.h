@@ -22,11 +22,10 @@ struct proto_map6_pub;
  */
 int bus_open(int read_fd, int write_fd);
 
-/* slot is the communication session. team_map is 0 when the flag
- * is clear: the session is recorded and map traffic is ignored.
+/* slot is the communication session. team_id 0 records the session
+ * and ignores map traffic.
  */
-void bus_bind(uint32_t slot, uint32_t login_type, uint64_t login_id,
-	      uint32_t team_id, int team_map);
+void bus_bind(uint32_t slot, uint32_t login_type, uint64_t login_id, uint32_t team_id);
 void bus_unbind(uint32_t slot);
 
 /* After a stitched window is sent. Other sessions of this login are
@@ -43,9 +42,9 @@ int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 		const struct proto_msg_pack *packs, uint32_t npack);
 
 /* Hand each queued viewport to on_viewport. 0 when the inbox was
- * drained, -1 when on_viewport returns non-zero. A clear flag
- * returns 0. NULL on_viewport drops the copies. The payload is
- * freed after the callback returns.
+ * drained, -1 when on_viewport returns non-zero. A slot whose
+ * team_id is 0 returns 0. NULL on_viewport drops the copies. The
+ * payload is freed after the callback returns.
  */
 int bus_apply(uint32_t slot,
 	      int (*on_viewport)(void *ctx, const unsigned char *payload, uint32_t length),
@@ -74,8 +73,9 @@ void bus_note_actor(uint32_t slot, uint64_t actor_id);
 void bus_clear_actor(uint32_t slot, uint64_t actor_id);
 void bus_clear_actors(uint32_t slot);
 
-/* 1 when a bound session owns the id. team_map is not consulted.
- * Desire matches an admitted actor. Inspect matches login type 1.
+/* 1 when a bound session owns the id. Team membership is not
+ * consulted. Desire matches an admitted actor. Inspect matches
+ * login type 1.
  */
 int bus_actor_dest(uint64_t actor_id, uint32_t *login_type, uint64_t *login_id);
 int bus_account_dest(uint64_t account, uint32_t *login_type, uint64_t *login_id);

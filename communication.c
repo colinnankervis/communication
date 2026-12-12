@@ -18,10 +18,9 @@
  * membership after that login. On
  * success a player login asks the simulation to place that account's
  * object, then this process sends one view HELLO, one snapshot, and
- * one actions message. A ruleset6 login with team_map set
- * also receives an account frame. A login on a
- * team with the flag clear receives the frame with the team
- * name and team_map 0. A clear flag with no team does not. An
+ * one actions message. A ruleset6 login also receives an
+ * account frame. The frame byte is 1. A team name follows
+ * when this login has one. An
  * agent does not ENTER. It still receives
  * HELLO and the snapshot. send_observation already
  * copies the map when the account has no body. entered stays 0, so
@@ -274,7 +273,6 @@ struct job_result {
 	/* core.users.username. Used when the profile has no display name. */
 	char store_name[PROTO_USERNAME_MAX + 1u];
 	char spawn[64];
-	uint8_t team_map;
 	/* Both player_profile coordinates set. Absolute world cell. */
 	uint8_t have_spawn;
 	int32_t world_x;
@@ -1032,20 +1030,18 @@ static int load_player_profile(MYSQL *db, uint64_t user_id, struct job_result *r
 	char name[33];
 	unsigned long name_len = 0;
 	char name_null = 0;
-	unsigned char flag = 0;
-	char flag_null = 0;
 	int32_t spawn_x = 0;
 	int32_t spawn_y = 0;
 	char spawn_x_null = 1;
 	char spawn_y_null = 1;
 	MYSQL_BIND in;
-	MYSQL_BIND out[4];
+	MYSQL_BIND out[3];
 	int fetch;
 	int n;
 
 	result->identity_kind = (uint16_t)PROTO_IDENTITY_PLAYER;
 	n = snprintf(sql, sizeof sql,
-		"SELECT display_name, team_map, spawn_x, spawn_y FROM `%s`.player_profile "
+		"SELECT display_name, spawn_x, spawn_y FROM `%s`.player_profile "
 		"WHERE user_id = ?",
 		game_database);
 	if (n < 0 || (size_t)n >= sizeof sql)
@@ -1069,16 +1065,12 @@ static int load_player_profile(MYSQL *db, uint64_t user_id, struct job_result *r
 	out[0].buffer_length = sizeof name;
 	out[0].length = &name_len;
 	out[0].is_null = &name_null;
-	out[1].buffer_type = MYSQL_TYPE_TINY;
-	out[1].buffer = &flag;
-	out[1].is_unsigned = 1;
-	out[1].is_null = &flag_null;
+	out[1].buffer_type = MYSQL_TYPE_LONG;
+	out[1].buffer = &spawn_x;
+	out[1].is_null = &spawn_x_null;
 	out[2].buffer_type = MYSQL_TYPE_LONG;
-	out[2].buffer = &spawn_x;
-	out[2].is_null = &spawn_x_null;
-	out[3].buffer_type = MYSQL_TYPE_LONG;
-	out[3].buffer = &spawn_y;
-	out[3].is_null = &spawn_y_null;
+	out[2].buffer = &spawn_y;
+	out[2].is_null = &spawn_y_null;
 	if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_bind_result(st, out) != 0 ||
 	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
 		note("login: errno %d\n", mysql_stmt_errno(st));
@@ -1097,8 +1089,6 @@ static int load_player_profile(MYSQL *db, uint64_t user_id, struct job_result *r
 	if (fetch != 0 && fetch != MYSQL_DATA_TRUNCATED)
 		return -1;
 	take_name(result, name, name_len, name_null);
-	if (!flag_null && flag == 1)
-		result->team_map = 1;
 	if (!spawn_x_null && !spawn_y_null) {
 		result->have_spawn = 1;
 		result->world_x = spawn_x;
@@ -1117,16 +1107,14 @@ static int load_agent_profile(MYSQL *db, uint64_t agent_id, struct job_result *r
 	char name[33];
 	unsigned long name_len = 0;
 	char name_null = 0;
-	unsigned char flag = 0;
-	char flag_null = 0;
 	MYSQL_BIND in;
-	MYSQL_BIND out[2];
+	MYSQL_BIND out[1];
 	int fetch;
 	int n;
 
 	result->identity_kind = (uint16_t)PROTO_IDENTITY_AGENT;
 	n = snprintf(sql, sizeof sql,
-		"SELECT agent_name, team_map FROM `%s`.agent_profile WHERE agent_id = ?",
+		"SELECT agent_name FROM `%s`.agent_profile WHERE agent_id = ?",
 		game_database);
 	if (n < 0 || (size_t)n >= sizeof sql)
 		return -1;
@@ -1149,10 +1137,6 @@ static int load_agent_profile(MYSQL *db, uint64_t agent_id, struct job_result *r
 	out[0].buffer_length = sizeof name;
 	out[0].length = &name_len;
 	out[0].is_null = &name_null;
-	out[1].buffer_type = MYSQL_TYPE_TINY;
-	out[1].buffer = &flag;
-	out[1].is_unsigned = 1;
-	out[1].is_null = &flag_null;
 	if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_bind_result(st, out) != 0 ||
 	    mysql_stmt_execute(st) != 0 || mysql_stmt_store_result(st) != 0) {
 		note("login: errno %d\n", mysql_stmt_errno(st));
@@ -1171,8 +1155,6 @@ static int load_agent_profile(MYSQL *db, uint64_t agent_id, struct job_result *r
 	if (fetch != 0 && fetch != MYSQL_DATA_TRUNCATED)
 		return -1;
 	take_name(result, name, name_len, name_null);
-	if (!flag_null && flag == 1)
-		result->team_map = 1;
 	return 0;
 }
 
@@ -3050,7 +3032,8 @@ static uint64_t container_pack_key(const struct proto_map_object *obj)
 {
 	uint32_t kind = obj->designation_id;
 
-	if (kind == RULESET6_KIND_HALL || kind == RULESET6_KIND_BAG)
+	if (kind == RULESET6_KIND_HALL || kind == RULESET6_KIND_BAG ||
+	    kind == RULESET6_KIND_DEAD_UNIT)
 		return proto_cargo_container_key(obj->object_id);
 	if (obj->object_id >= PROTO_PLAYER_OBJECT_BASE)
 		return obj->object_id - PROTO_PLAYER_OBJECT_BASE;
@@ -3064,9 +3047,32 @@ static int wire_container(uint32_t kind)
 	       kind == RULESET6_KIND_UNIT || kind == RULESET6_KIND_DEAD_UNIT;
 }
 
+/* Even kind at or above 30 with the published vitals mark.
+ * agent_mark is set only when vitals and identity are both stored.
+ */
+static int offer_living(const struct proto_map_object *obj)
+{
+	uint32_t kind;
+
+	if (obj == NULL || obj->agent_mark == 0)
+		return 0;
+	kind = obj->designation_id;
+	return kind >= 30u && (kind & 1u) == 0u;
+}
+
+static int strike_body(const struct proto_map_object *self)
+{
+	if (self == NULL)
+		return 0;
+	return self->designation_id == RULESET6_KIND_PLAYER ||
+	       self->designation_id == RULESET6_KIND_UNIT;
+}
+
 /* Window coordinates are already unwrapped, so Chebyshev against the
  * actor cell is the torus distance for anything the 9×9 shows.
- * The four verbs are not gated on pause. Steps are.
+ * The four verbs are not gated on pause. Steps are. Attack is
+ * omitted while the map is paused. A player or a kind-40 unit
+ * receives it. A deer does not.
  */
 static void build_offers(const struct proto_map_object *self, int32_t cx, int32_t cy,
 			 uint32_t map_flags, const struct proto_map6_cell *cells,
@@ -3079,6 +3085,7 @@ static void build_offers(const struct proto_map_object *self, int32_t cx, int32_
 	static const uint16_t step_id[4] = {PROTO_ACTION_W, PROTO_ACTION_A, PROTO_ACTION_S,
 					    PROTO_ACTION_D};
 	struct proto_afford_target harvest_tg[PROTO_MAP6_AFFORD_TARGETS];
+	struct proto_afford_target attack_tg[PROTO_MAP6_AFFORD_TARGETS];
 	struct proto_afford_target deposit_tg[PROTO_MAP6_AFFORD_TARGETS];
 	struct proto_afford_target withdraw_tg[PROTO_MAP6_AFFORD_TARGETS];
 	struct proto_afford_target pickup_tg[PROTO_MAP6_AFFORD_TARGETS];
@@ -3087,6 +3094,7 @@ static void build_offers(const struct proto_map_object *self, int32_t cx, int32_
 	const struct proto_map6_cargo_pack *mine;
 	const struct proto_map6_cargo_pack *hall_pack = NULL;
 	uint16_t harvest_n = 0;
+	uint16_t attack_n = 0;
 	uint16_t deposit_n = 0;
 	uint16_t withdraw_n = 0;
 	uint16_t pickup_n = 0;
@@ -3136,6 +3144,14 @@ static void build_offers(const struct proto_map_object *self, int32_t cx, int32_
 			continue;
 		if (!near1(cx, cy, obj->x, obj->y))
 			continue;
+		if (!paused && strike_body(self) && offer_living(obj) &&
+		    obj->object_id != self->object_id &&
+		    attack_n < PROTO_MAP6_AFFORD_TARGETS) {
+			attack_tg[attack_n].entity_id = obj->object_id;
+			attack_tg[attack_n].x = obj->x;
+			attack_tg[attack_n].y = obj->y;
+			attack_n++;
+		}
 		if (pubs != NULL && i < nshown)
 			qty = pubs[i].quantity;
 		if (room && kind == RULESET6_KIND_DEER && qty > 0 &&
@@ -3199,16 +3215,17 @@ static void build_offers(const struct proto_map_object *self, int32_t cx, int32_
 		}
 	}
 	push_row(out, (uint16_t)PROTO_ACTION_HARVEST, harvest_tg, harvest_n);
+	push_row(out, (uint16_t)PROTO_ACTION_ATTACK, attack_tg, attack_n);
 	push_row(out, (uint16_t)PROTO_ACTION_DEPOSIT, deposit_tg, deposit_n);
 	push_row(out, (uint16_t)PROTO_ACTION_WITHDRAW, withdraw_tg, withdraw_n);
 	if (gm) {
 		static const uint16_t gm_ids[] = {
 			PROTO_ACTION_KICK, PROTO_ACTION_DESTROY, PROTO_ACTION_DEATH,
-			PROTO_ACTION_SCAN, PROTO_ACTION_CREATE
+			PROTO_ACTION_SCAN, PROTO_ACTION_CREATE, PROTO_ACTION_SPAWN
 		};
 
 		mark_target(&one);
-		for (i = 0; i < 5u; i++)
+		for (i = 0; i < (uint32_t)(sizeof gm_ids / sizeof gm_ids[0]); i++)
 			push_row(out, gm_ids[i], &one, 1);
 		if (out->count < PROTO_MAP6_AFFORD_ACTIONS) {
 			struct proto_afford_target terrain_tg[PROTO_MAP6_AFFORD_TARGETS];
@@ -3787,7 +3804,8 @@ static uint32_t collect_packs(const struct held_leaf *held, uint32_t nheld,
 }
 
 static int gather_shown(const struct held_leaf *held, uint32_t nheld, int32_t ox, int32_t oy,
-			int32_t world, struct proto_map_object *shown, struct proto_map6_pub *pubs,
+			int32_t world, const struct proto_map6_cell *cells,
+			struct proto_map_object *shown, struct proto_map6_pub *pubs,
 			uint32_t *nshown)
 {
 	uint32_t h;
@@ -3815,6 +3833,17 @@ static int gather_shown(const struct held_leaf *held, uint32_t nheld, int32_t ox
 				continue;
 			one.x = sx;
 			one.y = sy;
+			if (cells != NULL) {
+				int32_t lx = one.x - ox;
+				int32_t ly = one.y - oy;
+
+				if (lx >= 0 && ly >= 0 && lx < (int32_t)PROTO_VIEW6_SIDE &&
+				    ly < (int32_t)PROTO_VIEW6_SIDE &&
+				    !(lx == PROTO_VIEW6_CENTER && ly == PROTO_VIEW6_CENTER) &&
+				    cells[(uint32_t)ly * PROTO_VIEW6_SIDE + (uint32_t)lx].terrain_id ==
+					    0)
+					continue;
+			}
 			if (pub_for_object(&held[h], one.object_id, &pubs[*nshown]) != 0)
 				return -1;
 			pubs[*nshown].x = one.x;
@@ -3940,7 +3969,8 @@ static int offers_at(uint64_t actor, int caste, int32_t cx, int32_t cy, struct s
 		}
 		nheld++;
 	}
-	if (gather_shown(held, nheld, win.origin_x, win.origin_y, world, shown, pubs, &nshown) != 0)
+	if (gather_shown(held, nheld, win.origin_x, win.origin_y, world, cells, shown, pubs,
+			 &nshown) != 0)
 		goto done;
 	for (i = 0; i < nshown; i++) {
 		if (object_is_actor(&shown[i], actor, caste)) {
@@ -4173,6 +4203,7 @@ static int stitch_from_held(const struct held_leaf *held, uint32_t nheld, int32_
 			out->y = wy;
 		}
 	}
+	stitch_fog(cells);
 	return 0;
 }
 
@@ -4314,7 +4345,7 @@ static int sig_posted(const uint64_t *sigs, uint32_t n, uint64_t sig)
 }
 
 static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_gen, int *have_base,
-			  int team_map, uint64_t *sent_world, int *grid_sent)
+			  uint64_t *sent_world, int *grid_sent)
 {
 	struct held_leaf held[PROTO_SCAFFOLD_LEAVES];
 	struct proto_map_object *world = NULL;
@@ -4483,8 +4514,8 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 				publish_window = 1;
 			}
 			win.publisher = caste ? actors[i] : 0;
-			if (gather_shown(held, nheld, win.origin_x, win.origin_y, world_side, shown,
-					 shown_pubs, &nshown) != 0) {
+			if (gather_shown(held, nheld, win.origin_x, win.origin_y, world_side, cells,
+					 shown, shown_pubs, &nshown) != 0) {
 				free(pack);
 				goto out;
 			}
@@ -4522,7 +4553,7 @@ static int send_map6_view(int fd, int slot, uint64_t observer, uint64_t *sent_ge
 				nmsg = fill_msg_packs(msg_packs, 32, shown, nshown, pack_ptrs,
 						      npack_ptrs);
 			}
-			if (publish_window && team_map && slot >= 0) {
+			if (publish_window && slot >= 0) {
 				uint64_t mine = view_sig(slot, caste, actors[i], cells, shown,
 							 shown_pubs, nshown, 1);
 				uint64_t full = view_sig(slot, 0, 0, cells, shown, shown_pubs, nshown,
@@ -4641,7 +4672,7 @@ out:
 }
 
 static int send_observation(int fd, int slot, uint64_t observer, uint64_t *sent_gen, int *have_base,
-			    int team_map, uint64_t *sent_world, int *grid_sent)
+			    uint64_t *sent_world, int *grid_sent)
 {
 	struct proto_view_snapshot snap;
 
@@ -4678,8 +4709,7 @@ static int send_observation(int fd, int slot, uint64_t observer, uint64_t *sent_
 			return -1;
 		return 0;
 	}
-	return send_map6_view(fd, slot, observer, sent_gen, have_base, team_map, sent_world,
-			      grid_sent);
+	return send_map6_view(fd, slot, observer, sent_gen, have_base, sent_world, grid_sent);
 }
 
 /* The actions record is inside the snapshot payload. The ids follow,
@@ -6581,7 +6611,7 @@ static uint64_t map_generation(void)
 }
 
 static int watch_generation(int fd, int slot, uint64_t observer, uint64_t *sent_gen, int *have_base,
-			    int team_map, uint64_t *sent_world, int *grid_sent)
+			    uint64_t *sent_world, int *grid_sent)
 {
 	uint64_t now;
 	uint64_t got = 0;
@@ -6591,8 +6621,7 @@ static int watch_generation(int fd, int slot, uint64_t observer, uint64_t *sent_
 	now = map_generation();
 	if (now == *sent_gen)
 		return 0;
-	if (send_observation(fd, slot, observer, &got, have_base, team_map, sent_world,
-			     grid_sent) != 0)
+	if (send_observation(fd, slot, observer, &got, have_base, sent_world, grid_sent) != 0)
 		return -1;
 	*sent_gen = got;
 	return 0;
@@ -6764,12 +6793,10 @@ static int send_account(int fd, const struct job_result *result)
 		return -1;
 	memset(&body, 0, sizeof body);
 	memset(raw, 0, sizeof raw);
-	body.team_map = result->team_map ? 1 : 0;
+	body.team_map = 1;
 	if (result->team_len > 0 && result->team_len <= PROTO_TEAM_NAME_MAX &&
 	    proto_team_name_ok((const uint8_t *)result->team_name, result->team_len))
 		body.team_len = result->team_len;
-	if (body.team_map == 0 && body.team_len == 0)
-		return 0;
 	memcpy(raw, &body, sizeof body);
 	n = (uint32_t)sizeof body;
 	if (body.team_len != 0) {
@@ -7351,8 +7378,7 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 	memset(&share, 0, sizeof share);
 	share.fd = fd;
 	share.sent_world = &sent_world;
-	bus_bind((uint32_t)slot, result.login_type, result.login_id, result.team_id,
-		 result.team_map);
+	bus_bind((uint32_t)slot, result.login_type, result.login_id, result.team_id);
 	if (scaffold_base != NULL) {
 		if (!result.agent) {
 			struct proto_enter annex;
@@ -7368,7 +7394,7 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 				annex.world_y = result.world_y;
 			}
 			annex.identity_kind = result.identity_kind;
-			annex.family_id = 0;
+			annex.team_id = 0;
 			annex.actor_id = result.account_id;
 			if (post_action((uint32_t)slot, (uint16_t)PROTO_ACTION_ENTER,
 					result.account_id, result.kind, &annex, &seq) != 0) {
@@ -7398,22 +7424,20 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 			goto out;
 		}
 		if (send_observation(fd, slot, result.account_id, &sent_gen, view_base,
-				     result.team_map, &sent_world, &grid_sent) != 0) {
+				     &sent_world, &grid_sent) != 0) {
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
 		/* Teammate windows follow the first observation.
 		 */
-		if (result.team_map)
-			share.live = 1;
+		share.live = 1;
 		for (;;) {
 			struct pollfd pfd;
 			int pr;
 			int taken;
 
 			note_team_drops();
-			if (result.team_map &&
-			    bus_apply((uint32_t)slot, push_team_window, &share) != 0) {
+			if (bus_apply((uint32_t)slot, push_team_window, &share) != 0) {
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
 			}
@@ -7433,7 +7457,7 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 				break;
 			}
 			if (watch_generation(fd, slot, result.account_id, &sent_gen, view_base,
-					     result.team_map, &sent_world, &grid_sent) != 0) {
+					     &sent_world, &grid_sent) != 0) {
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
 			}
@@ -7470,7 +7494,7 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 				continue;
 			if (wait_applied((uint32_t)slot, &seq) != 0 ||
 			    send_observation(fd, slot, result.account_id, &sent_gen, view_base,
-					     result.team_map, &sent_world, &grid_sent) != 0) {
+					     &sent_world, &grid_sent) != 0) {
 				note_disc(slot, COMM_DISC_ERROR);
 				break;
 			}
@@ -7493,13 +7517,11 @@ static void handle_client(int fd, const struct handshake_ticket *ticket, int *he
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
-		if (send_observation(fd, slot, 0, NULL, NULL, result.team_map, &sent_world,
-				     &grid_sent) != 0) {
+		if (send_observation(fd, slot, 0, NULL, NULL, &sent_world, &grid_sent) != 0) {
 			note_disc(slot, COMM_DISC_ERROR);
 			goto out;
 		}
-		if (result.team_map)
-			share.live = 1;
+		share.live = 1;
 		while ((rd = read_full(fd, &sink, 1)) == 0)
 			continue;
 		if (rd < 0)
@@ -8366,6 +8388,8 @@ static void test_stitch_offers(void)
 		     "deposit names the meat at the hall");
 	claim_expect(offer_row(&offers, (uint16_t)PROTO_ACTION_HARVEST, 1100, 10, 1),
 		     "deer with quantity is harvest");
+	claim_expect(!offer_id(&offers, (uint16_t)PROTO_ACTION_ATTACK),
+		     "a corpse is not an attack");
 
 	build_offers(&self, 10, 0, 0, cells, shown, pubs, 2, pp, 1, &offers);
 	claim_expect(!offer_id(&offers, (uint16_t)PROTO_ACTION_DEPOSIT),
@@ -8404,6 +8428,130 @@ static void test_stitch_offers(void)
 	claim_expect(n == 2 && ids[0] == (uint16_t)PROTO_ACTION_W &&
 			     ids[1] == (uint16_t)PROTO_ACTION_HARVEST,
 		     "deposit is replaced by the window");
+}
+
+static void put_body(struct proto_map_object *obj, uint64_t id, int32_t x, int32_t y,
+		     uint32_t kind, int living)
+{
+	memset(obj, 0, sizeof *obj);
+	obj->object_id = id;
+	obj->x = x;
+	obj->y = y;
+	obj->designation_id = kind;
+	if (living)
+		obj->agent_mark = 1;
+}
+
+/* A player or a kind-40 unit sees each other living body within
+ * Chebyshev 1. Pause, a corpse, an empty create, a hall, a far
+ * body, a carried body, and the attacker herself stay off the row.
+ * replace_verbs leaves attack on the ruleset list.
+ */
+static void test_attack_offers(void)
+{
+	struct proto_map_object self;
+	struct proto_map_object shown[12];
+	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
+	struct stitch_offers offers;
+	uint16_t ids[4];
+	uint32_t n;
+	uint32_t nshown;
+
+	memset(&self, 0, sizeof self);
+	memset(shown, 0, sizeof shown);
+	memset(cells, 0, sizeof cells);
+	self.object_id = PROTO_PLAYER_OBJECT_BASE + 70ull;
+	self.x = 10;
+	self.y = 0;
+	self.designation_id = RULESET6_KIND_PLAYER;
+	self.agent_mark = 1;
+	nshown = 0;
+	put_body(&shown[nshown++], self.object_id, 10, 0, RULESET6_KIND_PLAYER, 1);
+	put_body(&shown[nshown++], 2001, 10, 1, RULESET6_KIND_DEER_LIVE, 1);
+	put_body(&shown[nshown++], 2002, 11, 0, RULESET6_KIND_DEER, 0);
+	put_body(&shown[nshown++], 2003, 9, 0, RULESET6_KIND_DEER_LIVE, 0);
+	put_body(&shown[nshown++], 2004, 10, -1, RULESET6_KIND_HALL, 0);
+	put_body(&shown[nshown++], 2005, 11, 1, 90u, 1);
+	put_body(&shown[nshown++], 2006, 12, 0, RULESET6_KIND_UNIT, 1);
+	put_body(&shown[nshown++], PROTO_PLAYER_OBJECT_BASE + 71ull, 9, 1, RULESET6_KIND_PLAYER, 1);
+	put_body(&shown[nshown++], 2007, 10, 1, RULESET6_KIND_DEER_LIVE, 1);
+	shown[nshown - 1].flags = (uint32_t)PROTO_OBJECT_CARRIED;
+	put_body(&shown[nshown++], 2008, 10, 0, RULESET6_KIND_MEAT, 0);
+	put_body(&shown[nshown++], 2009, 10, 0, RULESET6_KIND_UNIT, 1);
+	put_body(&shown[nshown++], 2010, 11, -1, RULESET6_KIND_DEAD_PLAYER, 1);
+
+	build_offers(&self, 10, 0, 0, cells, shown, NULL, nshown, NULL, 0, &offers);
+	claim_expect(offer_row(&offers, (uint16_t)PROTO_ACTION_ATTACK, 2001, 10, 1),
+		     "a live deer is an attack");
+	claim_expect(offer_row(&offers, (uint16_t)PROTO_ACTION_ATTACK, 2005, 11, 1),
+		     "a live bear is an attack");
+	claim_expect(offer_row(&offers, (uint16_t)PROTO_ACTION_ATTACK,
+			       PROTO_PLAYER_OBJECT_BASE + 71ull, 9, 1),
+		     "another player is an attack");
+	claim_expect(offer_row(&offers, (uint16_t)PROTO_ACTION_ATTACK, 2009, 10, 0),
+		     "a body on her cell is an attack");
+	claim_expect(!offer_row(&offers, (uint16_t)PROTO_ACTION_ATTACK, self.object_id, 10, 0),
+		     "she is not her own attack");
+	claim_expect(!offer_row(&offers, (uint16_t)PROTO_ACTION_ATTACK, 2002, 11, 0),
+		     "a corpse is not an attack");
+	claim_expect(!offer_row(&offers, (uint16_t)PROTO_ACTION_ATTACK, 2003, 9, 0),
+		     "an empty create is not an attack");
+	claim_expect(!offer_row(&offers, (uint16_t)PROTO_ACTION_ATTACK, 2004, 10, -1),
+		     "a hall is not an attack");
+	claim_expect(!offer_row(&offers, (uint16_t)PROTO_ACTION_ATTACK, 2006, 12, 0),
+		     "a far body is not an attack");
+	claim_expect(!offer_row(&offers, (uint16_t)PROTO_ACTION_ATTACK, 2007, 10, 1),
+		     "a carried body is not an attack");
+	claim_expect(!offer_row(&offers, (uint16_t)PROTO_ACTION_ATTACK, 2008, 10, 0),
+		     "meat is not an attack");
+	claim_expect(!offer_row(&offers, (uint16_t)PROTO_ACTION_ATTACK, 2010, 11, -1),
+		     "an odd kind is not an attack");
+
+	build_offers(&self, 10, 0, (uint32_t)PROTO_MAP_PAUSED, cells, shown, NULL, nshown, NULL, 0,
+		     &offers);
+	claim_expect(!offer_id(&offers, (uint16_t)PROTO_ACTION_ATTACK),
+		     "pause omits attack");
+
+	self.flags = (uint32_t)PROTO_OBJECT_GM;
+	build_offers(&self, 10, 0, (uint32_t)PROTO_MAP_PAUSED, cells, shown, NULL, nshown, NULL, 0,
+		     &offers);
+	claim_expect(!offer_id(&offers, (uint16_t)PROTO_ACTION_ATTACK),
+		     "a paused game master has no attack");
+	claim_expect(offer_id(&offers, (uint16_t)PROTO_ACTION_DEATH),
+		     "death stays on the game-master list");
+
+	self.flags = 0;
+	self.designation_id = RULESET6_KIND_DEAD_PLAYER;
+	build_offers(&self, 10, 0, 0, cells, shown, NULL, nshown, NULL, 0, &offers);
+	claim_expect(!offer_id(&offers, (uint16_t)PROTO_ACTION_ATTACK),
+		     "a dead player has no attack");
+
+	self.designation_id = RULESET6_KIND_DEER_LIVE;
+	self.agent_mark = 1;
+	build_offers(&self, 10, 0, 0, cells, shown, NULL, nshown, NULL, 0, &offers);
+	claim_expect(!offer_id(&offers, (uint16_t)PROTO_ACTION_ATTACK),
+		     "a deer is not offered attack");
+
+	self.designation_id = RULESET6_KIND_UNIT;
+	self.object_id = 3000;
+	self.actor_id = PROTO_UNIT_ACTOR_BASE + 3000ull;
+	build_offers(&self, 10, 0, 0, cells, shown, NULL, nshown, NULL, 0, &offers);
+	claim_expect(offer_row(&offers, (uint16_t)PROTO_ACTION_ATTACK, 2001, 10, 1),
+		     "a unit is offered attack");
+
+	ids[0] = (uint16_t)PROTO_ACTION_W;
+	ids[1] = (uint16_t)PROTO_ACTION_ATTACK;
+	ids[2] = (uint16_t)PROTO_ACTION_HARVEST;
+	ids[3] = (uint16_t)PROTO_ACTION_DEPOSIT;
+	memset(&offers, 0, sizeof offers);
+	offers.count = 1;
+	offers.rows[0].action_id = (uint16_t)PROTO_ACTION_HARVEST;
+	offers.rows[0].target_count = 1;
+	n = replace_verbs(ids, 4, &offers);
+	claim_expect(n == 3 && ids[0] == (uint16_t)PROTO_ACTION_W &&
+			     ids[1] == (uint16_t)PROTO_ACTION_ATTACK &&
+			     ids[2] == (uint16_t)PROTO_ACTION_HARVEST,
+		     "attack stays on the ruleset list");
 }
 
 int main(void)
@@ -8477,6 +8625,7 @@ int main(void)
 	roster_copy_cases();
 	test_reused_scan_seq();
 	test_stitch_offers();
+	test_attack_offers();
 	free(region);
 	if (claim_fails != 0) {
 		fprintf(stderr, "%d failed\n", claim_fails);

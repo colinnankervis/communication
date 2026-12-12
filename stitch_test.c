@@ -86,6 +86,154 @@ static const struct proto_map6_cell *at(const struct proto_map6_cell *cells, int
 	return &cells[(uint32_t)(y - oy) * PROTO_VIEW6_SIDE + (uint32_t)(x - ox)];
 }
 
+static void fill_plains(struct proto_map6_cell *cells)
+{
+	int y;
+	int x;
+
+	for (y = 0; y < (int)PROTO_VIEW6_SIDE; y++) {
+		for (x = 0; x < (int)PROTO_VIEW6_SIDE; x++) {
+			struct proto_map6_cell *c =
+				&cells[(uint32_t)y * PROTO_VIEW6_SIDE + (uint32_t)x];
+
+			memset(c, 0, sizeof *c);
+			c->x = x;
+			c->y = y;
+			c->terrain_id = PROTO_TERRAIN_PLAINS;
+			c->flags = 7;
+			c->watermark = 9;
+		}
+	}
+}
+
+static int north_hidden(int x, int y)
+{
+	return (x == 4 && y == 6) || (x == 3 && y == 7) || (x == 4 && y == 7) ||
+	       (x == 5 && y == 7) || (x == 2 && y == 8) || (x == 3 && y == 8) ||
+	       (x == 4 && y == 8) || (x == 5 && y == 8) || (x == 6 && y == 8);
+}
+
+static void expect_open(const struct proto_map6_cell *cells, const char *what)
+{
+	uint32_t i;
+
+	for (i = 0; i < PROTO_VIEW6_CELLS; i++) {
+		expect(cells[i].terrain_id == PROTO_TERRAIN_PLAINS && cells[i].flags == 7 &&
+			       cells[i].watermark == 9,
+		       what);
+	}
+}
+
+static void fog_cases(void)
+{
+	struct proto_map6_cell cells[PROTO_VIEW6_CELLS];
+	int x;
+	int y;
+
+	fill_plains(cells);
+	cells[5u * PROTO_VIEW6_SIDE + 4u].terrain_id = PROTO_TERRAIN_FOREST;
+	stitch_fog(cells);
+	for (y = 0; y < (int)PROTO_VIEW6_SIDE; y++) {
+		for (x = 0; x < (int)PROTO_VIEW6_SIDE; x++) {
+			const struct proto_map6_cell *c =
+				&cells[(uint32_t)y * PROTO_VIEW6_SIDE + (uint32_t)x];
+
+			if (north_hidden(x, y)) {
+				expect(c->terrain_id == 0 && c->flags == 0 && c->watermark == 0 &&
+					       c->x == x && c->y == y,
+				       "north forest hides");
+				continue;
+			}
+			if (x == 4 && y == 5) {
+				expect(c->terrain_id == PROTO_TERRAIN_FOREST && c->flags == 7,
+				       "north forest stays");
+				continue;
+			}
+			expect(c->terrain_id == PROTO_TERRAIN_PLAINS && c->flags == 7 &&
+				       c->watermark == 9,
+			       "north forest leaves the rest");
+		}
+	}
+
+	fill_plains(cells);
+	cells[5u * PROTO_VIEW6_SIDE + 4u].terrain_id = PROTO_TERRAIN_MOUNTAIN;
+	stitch_fog(cells);
+	for (y = 0; y < (int)PROTO_VIEW6_SIDE; y++) {
+		for (x = 0; x < (int)PROTO_VIEW6_SIDE; x++) {
+			const struct proto_map6_cell *c =
+				&cells[(uint32_t)y * PROTO_VIEW6_SIDE + (uint32_t)x];
+
+			if (north_hidden(x, y))
+				expect(c->terrain_id == 0 && c->flags == 0 && c->watermark == 0,
+				       "north mountain hides");
+			else if (x == 4 && y == 5)
+				expect(c->terrain_id == PROTO_TERRAIN_MOUNTAIN, "north mountain stays");
+			else
+				expect(c->terrain_id == PROTO_TERRAIN_PLAINS, "north mountain rest");
+		}
+	}
+
+	fill_plains(cells);
+	cells[5u * PROTO_VIEW6_SIDE + 4u].terrain_id = PROTO_TERRAIN_WATER;
+	stitch_fog(cells);
+	expect(cells[5u * PROTO_VIEW6_SIDE + 4u].terrain_id == PROTO_TERRAIN_WATER, "water stays");
+	for (y = 0; y < (int)PROTO_VIEW6_SIDE; y++) {
+		for (x = 0; x < (int)PROTO_VIEW6_SIDE; x++) {
+			if (x == 4 && y == 5)
+				continue;
+			expect(cells[(uint32_t)y * PROTO_VIEW6_SIDE + (uint32_t)x].terrain_id ==
+				       PROTO_TERRAIN_PLAINS,
+			       "water hides nothing");
+		}
+	}
+
+	fill_plains(cells);
+	cells[8u * PROTO_VIEW6_SIDE + 4u].terrain_id = PROTO_TERRAIN_FOREST;
+	stitch_fog(cells);
+	for (y = 0; y < (int)PROTO_VIEW6_SIDE; y++) {
+		for (x = 0; x < (int)PROTO_VIEW6_SIDE; x++) {
+			uint32_t terrain = PROTO_TERRAIN_PLAINS;
+
+			if (x == 4 && y == 8)
+				terrain = PROTO_TERRAIN_FOREST;
+			expect(cells[(uint32_t)y * PROTO_VIEW6_SIDE + (uint32_t)x].terrain_id ==
+				       terrain,
+			       "edge forest hides nothing past itself");
+		}
+	}
+
+	fill_plains(cells);
+	for (y = PROTO_VIEW6_CENTER - 1; y <= PROTO_VIEW6_CENTER + 1; y++) {
+		for (x = PROTO_VIEW6_CENTER - 1; x <= PROTO_VIEW6_CENTER + 1; x++) {
+			if (x == PROTO_VIEW6_CENTER && y == PROTO_VIEW6_CENTER)
+				continue;
+			cells[(uint32_t)y * PROTO_VIEW6_SIDE + (uint32_t)x].terrain_id =
+				PROTO_TERRAIN_FOREST;
+		}
+	}
+	stitch_fog(cells);
+	for (y = 0; y < (int)PROTO_VIEW6_SIDE; y++) {
+		for (x = 0; x < (int)PROTO_VIEW6_SIDE; x++) {
+			int near = x >= PROTO_VIEW6_CENTER - 1 && x <= PROTO_VIEW6_CENTER + 1 &&
+				   y >= PROTO_VIEW6_CENTER - 1 && y <= PROTO_VIEW6_CENTER + 1;
+			const struct proto_map6_cell *c =
+				&cells[(uint32_t)y * PROTO_VIEW6_SIDE + (uint32_t)x];
+
+			if (near && x == PROTO_VIEW6_CENTER && y == PROTO_VIEW6_CENTER)
+				expect(c->terrain_id == PROTO_TERRAIN_PLAINS, "deep center stays");
+			else if (near)
+				expect(c->terrain_id == PROTO_TERRAIN_FOREST, "deep neighbor stays");
+			else
+				expect(c->terrain_id == 0 && c->flags == 0 && c->watermark == 0,
+				       "deep forest hides the rest");
+		}
+	}
+
+	fill_plains(cells);
+	stitch_fog(cells);
+	expect_open(cells, "open window stays");
+}
+
 int main(void)
 {
 	struct proto_scaffold_mem_hdr *hdr;
@@ -225,6 +373,7 @@ int main(void)
 	expect(scaffold_cross_enterable(base, bytes, 0, 200, -1, 0, 4) == 1, "west wrap plains");
 
 	free(base);
+	fog_cases();
 	if (failed != 0) {
 		fprintf(stderr, "%d failed\n", failed);
 		return 1;
