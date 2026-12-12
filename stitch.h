@@ -61,10 +61,17 @@ int scaffold_cross_enterable(const void *base, size_t base_n, int32_t x, int32_t
  * is sampled from the leaf that owns it after wrapping onto
  * 0 .. side*leaves_wide-1. The cell x,y on the wire stay
  * origin+slot, which may be negative or past the world. An absent
- * leaf is terrain 0 and watermark 0. ruleset6_extract_viewport is
+ * leaf is terrain 0 and watermark 0. After the copy, stitch_fog
+ * clears every slot no ray reached. ruleset6_extract_viewport is
  * not used: its coordinates are local to one image.
  */
 int scaffold_stitch(const void *base, size_t base_n, int32_t cx, int32_t cy,
 		    struct proto_view6_window *win, struct proto_map6_cell *cells);
+
+/* Thirty-two Bresenham rays from the center slot. Forest and mountain
+ * stop a ray and stay visible. A slot no ray reaches gets terrain 0,
+ * flags 0, and watermark 0. x and y stay. cells is the 81-slot window.
+ */
+void stitch_fog(struct proto_map6_cell *cells);
 
 #endif

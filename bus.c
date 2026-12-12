@@ -37,7 +37,6 @@ struct bus_view {
 
 struct bus_slot {
 	int on;
-	int team_map;
 	uint32_t login_type;
 	uint64_t login_id;
 	uint32_t team_id;
@@ -324,7 +323,7 @@ static void deliver(const unsigned char *payload, uint32_t length, uint32_t team
 	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
 		struct bus_slot *slot = &slots[i];
 
-		if (!slot->on || !slot->team_map || slot->team_id != team)
+		if (!slot->on || slot->team_id == 0 || slot->team_id != team)
 			continue;
 		if (slot->login_type != route.dest_type || slot->login_id != route.dest_id)
 			continue;
@@ -381,7 +380,7 @@ static void deliver_chat(const unsigned char *payload, uint32_t length)
 	pthread_mutex_unlock(&bus_mu);
 }
 
-/* The queued bytes are the public record. team_map is not a gate.
+/* The queued bytes are the public record. Team membership is not a gate.
  * A body or account that is not on a live slot is not queued.
  */
 static void deliver_record(const unsigned char *payload, uint32_t length, int inspect)
@@ -440,7 +439,7 @@ static void deliver_record(const unsigned char *payload, uint32_t length, int in
 	pthread_mutex_unlock(&bus_mu);
 }
 
-/* The queued bytes are the public request. team_map is not a gate.
+/* The queued bytes are the public request. Team membership is not a gate.
  * A body that is not on a live slot is not queued.
  */
 static void deliver_request(const unsigned char *payload, uint32_t length)
@@ -666,7 +665,7 @@ int bus_open(int read_fd, int write_fd)
 	return 0;
 }
 
-void bus_bind(uint32_t slot, uint32_t login_type, uint64_t login_id, uint32_t team_id, int team_map)
+void bus_bind(uint32_t slot, uint32_t login_type, uint64_t login_id, uint32_t team_id)
 {
 	int wake = 0;
 	int old_on = 0;
@@ -683,7 +682,6 @@ void bus_bind(uint32_t slot, uint32_t login_type, uint64_t login_id, uint32_t te
 	}
 	slot_clear(&slots[slot]);
 	slots[slot].on = 1;
-	slots[slot].team_map = team_map ? 1 : 0;
 	slots[slot].login_type = login_type;
 	slots[slot].login_id = login_id;
 	slots[slot].team_id = team_id;
@@ -865,7 +863,7 @@ int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 	if (npack > 32u)
 		npack = 32u;
 	pthread_mutex_lock(&bus_mu);
-	if (!slots[slot].on || !slots[slot].team_map || slots[slot].team_id == 0) {
+	if (!slots[slot].on || slots[slot].team_id == 0) {
 		pthread_mutex_unlock(&bus_mu);
 		return 0;
 	}
@@ -923,14 +921,14 @@ int bus_publish(uint32_t slot, const struct proto_view6_window *win,
 	length = (uint32_t)need;
 
 	pthread_mutex_lock(&bus_mu);
-	if (!slots[slot].on || !slots[slot].team_map || slots[slot].team_id != team_id ||
+	if (!slots[slot].on || slots[slot].team_id == 0 || slots[slot].team_id != team_id ||
 	    slots[slot].login_id != login_id || slots[slot].login_type != login_type) {
 		pthread_mutex_unlock(&bus_mu);
 		free(packed);
 		return 0;
 	}
 	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
-		if (i == slot || !slots[i].on || !slots[i].team_map)
+		if (i == slot || !slots[i].on || slots[i].team_id == 0)
 			continue;
 		if (slots[i].login_type != login_type || slots[i].login_id != login_id)
 			continue;
@@ -969,7 +967,7 @@ int bus_apply(uint32_t slot,
 	if (!bus_on || slot >= PROTO_CONTROL_REGION_SESSION_CAP)
 		return 0;
 	pthread_mutex_lock(&bus_mu);
-	if (slots[slot].on && slots[slot].team_map) {
+	if (slots[slot].on && slots[slot].team_id != 0) {
 		for (i = 0; i < BUS_VIEWS; i++) {
 			if (!slots[slot].view[i].used)
 				continue;

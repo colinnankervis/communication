@@ -422,6 +422,82 @@ static const struct proto_map6_cell *sample_local(const unsigned char *image, si
 	return NULL;
 }
 
+static int slot_abs(int v)
+{
+	return v < 0 ? -v : v;
+}
+
+static int sight_blocked(uint32_t terrain)
+{
+	return terrain == PROTO_TERRAIN_FOREST || terrain == PROTO_TERRAIN_MOUNTAIN;
+}
+
+/* Integer Bresenham, strict inequalities. The center never stops a ray.
+ * A forest or mountain is marked, then the ray stops.
+ */
+static void fog_ray(struct proto_map6_cell *cells, unsigned char *seen, int x1, int y1)
+{
+	int x0 = PROTO_VIEW6_CENTER;
+	int y0 = PROTO_VIEW6_CENTER;
+	int dx = slot_abs(x1 - x0);
+	int dy = slot_abs(y1 - y0);
+	int sx = x0 < x1 ? 1 : -1;
+	int sy = y0 < y1 ? 1 : -1;
+	int err = dx - dy;
+
+	for (;;) {
+		int idx = y0 * (int)PROTO_VIEW6_SIDE + x0;
+		int e2;
+
+		seen[idx] = 1;
+		if (!(x0 == PROTO_VIEW6_CENTER && y0 == PROTO_VIEW6_CENTER) &&
+		    sight_blocked(cells[idx].terrain_id))
+			return;
+		if (x0 == x1 && y0 == y1)
+			return;
+		e2 = err * 2;
+		if (e2 > -dy) {
+			err -= dy;
+			x0 += sx;
+		}
+		if (e2 < dx) {
+			err += dx;
+			y0 += sy;
+		}
+	}
+}
+
+void stitch_fog(struct proto_map6_cell *cells)
+{
+	unsigned char seen[PROTO_VIEW6_CELLS];
+	int y;
+	int x;
+
+	if (cells == NULL)
+		return;
+	memset(seen, 0, sizeof seen);
+	for (y = 0; y < (int)PROTO_VIEW6_SIDE; y++) {
+		for (x = 0; x < (int)PROTO_VIEW6_SIDE; x++) {
+			if (x != 0 && x != (int)PROTO_VIEW6_SIDE - 1 && y != 0 &&
+			    y != (int)PROTO_VIEW6_SIDE - 1)
+				continue;
+			fog_ray(cells, seen, x, y);
+		}
+	}
+	for (y = 0; y < (int)PROTO_VIEW6_SIDE; y++) {
+		for (x = 0; x < (int)PROTO_VIEW6_SIDE; x++) {
+			uint32_t idx = (uint32_t)y * PROTO_VIEW6_SIDE + (uint32_t)x;
+			struct proto_map6_cell *cell = &cells[idx];
+
+			if (seen[idx])
+				continue;
+			cell->terrain_id = 0;
+			cell->flags = 0;
+			cell->watermark = 0;
+		}
+	}
+}
+
 int scaffold_stitch(const void *base, size_t base_n, int32_t cx, int32_t cy,
 		    struct proto_view6_window *win, struct proto_map6_cell *cells)
 {
@@ -484,5 +560,6 @@ int scaffold_stitch(const void *base, size_t base_n, int32_t cx, int32_t cy,
 	}
 	for (i = 0; i < PROTO_SCAFFOLD_LEAVES; i++)
 		free(copied[i]);
+	stitch_fog(cells);
 	return 0;
 }
