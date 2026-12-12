@@ -4798,6 +4798,7 @@ static int action_is_legal(uint64_t observer, uint16_t action_id)
 	int have = 0;
 	int placed = 0;
 	int caste = 0;
+	int paused_map = 0;
 
 	if (scaffold_base == NULL || ruleset == NULL || ruleset->legal_actions == NULL)
 		return 0;
@@ -4851,7 +4852,10 @@ static int action_is_legal(uint64_t observer, uint16_t action_id)
 			break;
 		}
 	}
+	paused_map = (m6->flags & (uint32_t)PROTO_MAP_PAUSED) != 0;
 	free(image);
+	if (paused_map)
+		return found;
 	if (found || !placed || !cardinal_step(action_id, &dx, &dy))
 		return found;
 	return scaffold_cross_enterable(scaffold_base, scaffold_bytes, wx, wy, dx, dy, leaf);
